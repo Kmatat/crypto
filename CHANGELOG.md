@@ -6,6 +6,90 @@ The number lives in `trader/__init__.py`; `/version` on Telegram and `desk versi
 the exact code revision, and every update message names the version it installed. The release calendar in
 `trader/macro_calendar.json` is refreshed from the official pages whenever its last date is within 90 days.
 
+## 1.10.0 - 2026-12-17
+
+Nothing changes by default: the AI desk ships switched off (`AI_TRADER=off`), and with that setting the main desk writes
+the same journal rows, places the same orders and sends the same cycle messages as 1.9.1. The only visible differences
+are one new line in the command list (`/aitrader`), in both help texts, and a few sentences in `/aibudget`, `/health`
+and the start message that change only once the AI desk is switched on. A test replays three scripted runs of the desk
+(trend rule offline, trend rule with the offline switch off, hourly agents) against a recording made on an untouched
+1.9.1 and demands the same journal, orders and messages.
+
+**The AI desk: an AI that trades paper money.** The owner's order: the desk had run for a long time without a winning
+trade, so let the AI trade. It is a **controlled paper experiment with a pass mark fixed in advance**, not a promise of
+profit. README section "The AI desk: an AI that trades paper money" has the whole story; in short:
+
+- **A second practice account**, default $5,000 (`AI_TRADER_BALANCE_USD`), in its own file `ai_desk.db` next to the
+  main journal, with its own simulated broker, Risk Manager state and loss brakes measured from its own start. It
+  writes nothing to the main journal's tables or settings keys. No change to the main database, no exchange order, no
+  new network host, key or dependency. Practice money only: there is no live setting.
+- **Once a day** (the first check after 00:00 UTC, and only in the first 6 hours of the UTC day; finished daily candles
+  only) Claude answers BUY, SELL or HOLD for each
+  coin you watch, with a confidence and a short reason. Long only, no shorting, no leverage. The Risk Manager approves,
+  sizes and stops every buy; stops and trailing stops are checked by the desk at every check. The AI sees only numbers
+  the desk computes from prices (no news, no outside text, none of its own earlier words), cannot change any limit,
+  setting, budget, mode or coin, and its answer is checked by code. The practice broker charges 0.05% slippage each
+  side on top of the 0.1% fee, so a round trip costs the 0.3% the AI is told about.
+- **Fails loudly, never by rules.** No Claude key, the daily AI budget used up, a failed call or an unusable answer mean
+  no new buys that day, open positions keep their stops, and one clear Telegram message that day says why.
+- **Days that are lost are not made up.** A day the desk was not running in those 6 hours is **missed**, a round that
+  was not finished when its day ended is **expired**; neither is caught up (no catch-up), and both count as days not decided
+  against the 80% rule below. A round that was carried out but interrupted by a crash is finished and counted once when the desk
+  comes back. An error in the AI step and a failed round are two separate messages.
+- **What the desk does with the AI's words:** the reason is shown as text only, cleaned first: a slash becomes a
+  hyphen, any word with an `@` or a `#`, any web address or link start is replaced by `[removed]`, every kind of quotation
+  mark becomes a plain apostrophe, control and invisible characters are dropped, and it is cut to 200 characters. A coin
+  the AI lists twice is treated as HOLD, and the message says so.
+- **Cost:** one call a day of about 2,000 tokens in (the desk budgets 3,000) and 300 to 700 out, about $0.01-$0.07 a day
+  at the default model's price (typically about $0.03, about $1 a month), at most about $0.33 on a day the AI thinks
+  very long. It counts in the daily AI budget and in `/aibudget`.
+- **Pass mark and stop rule, fixed before the first AI trade** (constants in `trader/aitrader.py`): the account is sold
+  out and halted at **85%** of its start (only `/aitrader resume` restarts it, and it can then never pass). The verdict,
+  worked out by code, every figure compared unrounded, and kept once as the verdict of record: TOO EARLY until **12 weeks
+  and 30 closed trades** (and at least 80% of the days decided); INACTIVE if **26 weeks** pass with fewer than 30 closed
+  trades, whatever the number of decided days; PASS only if it ended above its start after paying the AI's bill, beat the
+  main desk over the same days, had a profit factor (money won divided by money lost) of at least **1.3** after fees, a
+  worst drop of at most **10%** and was never halted; otherwise NOT PROVEN, naming each failed test. **NOT ENOUGH DAYS
+  DECIDED is an addition to that mark:** after 26 weeks with 30 or more closed trades but fewer than 80% of the days
+  decided, the verdict says so and is final; before 26 weeks a low share only keeps the verdict at TOO EARLY. A PASS is
+  evidence, not proof of skill: a trader with no skill passes marks like these roughly one time in ten to one time in five.
+- **What it will do:** long only, so while every coin is below its average it will mostly hold cash; 30 closed trades in
+  26 weeks are reachable only if it trades actively (INACTIVE is a likely answer). The scale depends on your limits:
+  with the default limits (3 slots of 10%) at most 30% of the account is ever in coins, so a good run is a few percent;
+  with the trend setup (8 slots of 10%) up to 80% can be in coins and the account can gain or lose tens of percent, with
+  the stop rule at a loss of 15%. The first message and `/aitrader status` print the figure for the limits in force. A
+  reported 2025 contest (17 days, leveraged crypto futures, real money) had 4 of 6 AI models lose 31-63%; not
+  comparable, but a warning.
+- **A slow Claude call** runs inside the main desk's trade step and can delay its next check (at most about 8 minutes,
+  once a day). The desk never asks Claude a second time; only the connection library may re-send that one request (up to
+  120 seconds each, 4 times in all), and it stays one answer. No stop is missed because of it, because emulated stops
+  are worked out from 1-minute prices since the position was opened. If a stop check cannot be read, the desk says so
+  and sells at once any position whose live price is already under its stop.
+- **On Telegram:** `/aitrader on|off|status|resume` (your chat only), a message on each day the round runs, a line in
+  `/health` and in the daily report only while it is on, halted or holding positions, and a line in `/aibudget`.
+  `/aitrader off` stops new rounds and buys but does not sell open practice positions: their stops keep watching them.
+- **Two new settings:** `AI_TRADER` (off or paper; anything else means off, with a note) and `AI_TRADER_BALANCE_USD`
+  (at least 100; the default 5000), both in the settings loader's list and in `.env.example`. The phone `/setup` list is
+  unchanged: the AI desk cannot be switched on from there.
+- **What it does not do:** no backtest of the AI (the model has seen the past; a forward paper trial is the only fair
+  test), no live trading, no change to the main desk's cycle, its journal schema or its reports.
+
+Other changes in this release:
+
+- **The one thing the two desks share** is the daily AI budget: the existing daily Claude meter (`ai_spend` in the main
+  journal) also counts the AI desk's call, which is how it shows in `/aibudget`. The AI desk's cost is **not** added to
+  the main desk's lifetime Claude total (`ai_spend_total`), so the main desk's "AI cost" lines stay as they were; the
+  AI desk keeps its own bill in `ai_desk.db`.
+- `ClaudeJSON.ask` now records why it returned nothing (`last_failure`: budget, unreachable, an HTTP status, refusal,
+  cut off, bad json). Nothing else uses it yet but the AI desk's failure message.
+- `desk reset` puts `ai_desk.db` aside too (as `ai_desk-<time>.db`) when it exists, because the AI desk's pass mark
+  compares it with the main desk over the same days; the weekly backup also sends it, only when it exists.
+- `Telegram.send_long` can send silently (the AI desk's daily round message arrives without a sound; its first
+  message, a failed day, a sale and a halt do not).
+- New tests: the recording of the main desk (`tests/golden_default_off.py` and its fixture), the settings pins, the
+  hook, command authorisation, isolation of failures, accounting through the existing journal, restarts, the stop rule,
+  the verdict, prompt hygiene and a fuzz of the answer checking.
+
 ## 1.9.1 - 2026-10-31
 
 Phase 3b of the multi-agent plan: **post-mortem and memory** (`trader/agents/memory.py`). Apart from one fix (the

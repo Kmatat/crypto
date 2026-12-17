@@ -24,6 +24,8 @@ ENV_KEYS = (
     "AI_BUDGET_PCT_MONTH",
     "AI_DAILY_BUDGET_USD",
     "AI_ORDER",
+    "AI_TRADER",
+    "AI_TRADER_BALANCE_USD",
     "ANTHROPIC_API_KEY",
     "AUTO_COINS",
     "AUTO_PROMOTE",
@@ -171,6 +173,9 @@ class Settings:
     free_ai_base_url: str = ""       # custom services, and Cloudflare (the address holds the account id)
     free_ai_daily_requests: int = 0  # requests a day per model the desk allows itself; 0 = the provider's default
     ai_order: str = "free-first"     # free-first: the free AI answers, Claude only when it cannot; or claude-first
+    # ---- the AI desk (trader/aidesk.py, 1.10.0): a second, separate PRACTICE account that the AI trades once a day ----
+    ai_trader: str = "off"           # off | paper (nothing else exists: the AI desk has no live mode); /aitrader switches it
+    ai_trader_balance_usd: float = 5000.0   # that account's starting practice money; fixed when its file is first made
     auto_update: bool = True         # install new code from GitHub automatically (else only notify)
     # ---- strategy laboratory (trader/lab.py): the desk proposes, tests and promotes strategy cards ----
     lab_enabled: bool = True
@@ -282,6 +287,10 @@ class Settings:
                 out.append("STRATEGY=trend needs at least one coin in SYMBOLS")
         if self.ai_order not in ("free-first", "claude-first"):
             out.append(f"AI_ORDER={self.ai_order!r} must be free-first or claude-first: using free-first")
+        if self.ai_trader == "paper" and not self.offline and not self.anthropic_key:
+            # the AI desk asks Claude and nothing else: without a key it can only say each day that it cannot decide
+            out.append("AI_TRADER=paper but there is no Claude key (ANTHROPIC_API_KEY): the AI desk cannot decide anything "
+                       "and will say so once every day. Add a key with `desk setup`, or switch it off with /aitrader off")
         from .agents.events import REQUESTS_PER_EVENT
         if self.events_daily_requests < 0:
             out.append("EVENTS_DAILY_REQUESTS must be 0 (off) or a positive number: the event study is off")
@@ -316,6 +325,17 @@ class Settings:
         typos: list[str] = []
         trend_values = (int(_tolerant("TREND_SMA_DAYS", 50, typos)), _tolerant("TREND_VOL_TARGET", 0.5, typos),
                         _tolerant("TREND_STOP_PCT", 0.25, typos))
+        # the AI desk: only off and paper exist. Anything else (live, real, on, a typo) is off with a note, never an
+        # error and never SystemExit (the phone setup loads the settings to check a change: a stop there would block it)
+        ai_trader = os.getenv("AI_TRADER", "off").strip().lower() or "off"
+        if ai_trader not in ("off", "paper"):
+            typos.append(f"AI_TRADER={ai_trader!r} is not allowed: only off and paper exist (the AI desk trades practice "
+                         "money only); off is used")
+            ai_trader = "off"
+        ai_balance = _tolerant("AI_TRADER_BALANCE_USD", 5000.0, typos)
+        if ai_balance < 100:
+            typos.append(f"AI_TRADER_BALANCE_USD={ai_balance:g} is below the $100 minimum: the tested value 5000 is used")
+            ai_balance = 5000.0
         return cls(
             migrations=((note,) if note else ()) + tuple(typos),
             mode=mode,
@@ -346,6 +366,8 @@ class Settings:
             free_ai_base_url=os.getenv("FREE_AI_BASE_URL", "").strip(),
             free_ai_daily_requests=int(float(os.getenv("FREE_AI_DAILY_REQUESTS") or 0)),
             ai_order=os.getenv("AI_ORDER", "free-first").strip().lower() or "free-first",
+            ai_trader=ai_trader,
+            ai_trader_balance_usd=ai_balance,
             auto_update=_b("AUTO_UPDATE", True),
             lab_enabled=_b("LAB_ENABLED", True),
             head_trader=_b("HEAD_TRADER", True),

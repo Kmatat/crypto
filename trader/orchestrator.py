@@ -119,6 +119,11 @@ class Orchestrator:
         # with `memory` in MENTOR_CHECKS - the memory's verdict in the checklist. The release list is the event study's
         # owner file next to the journal plus the shipped calendar and the shipped history of past releases
         self._release_owner = Path(s.db_path).with_name("macro_calendar.json") if s.db_path != ":memory:" else None
+        # the AI desk (1.10.0): a second practice account the AI trades once a day, off unless the owner switches it on.
+        # Built here without any file or network access (its constructor does none); imported here because it
+        # subclasses this class, so a module-level import would be circular
+        from .aidesk import AIDesk
+        self.ai_desk = AIDesk(self)
         self._memory_book: memory.MemoryBook | None = None
         self._releases: tuple = ([], None)
         self._backfill_memory()
@@ -394,6 +399,38 @@ class Orchestrator:
 
     # ---- the cycle ----
     def run_cycle(self) -> list[dict]:
+        """One check of the main desk (hourly or daily trend rule), then the AI desk's step. The AI step comes AFTER the
+        main desk's own work and cannot alter it: it only looks at the main desk's prices and journal, trades its own
+        separate practice account, and any error in it is caught in ai_step. It also runs when the main check raised, so
+        that the practice account's stops still watch their positions; the main check's own exception then goes on
+        unchanged. With the default settings (AI_TRADER=off, no AI file) the step does nothing at all."""
+        try:
+            return self._main_cycle()
+        finally:
+            self.ai_step()
+
+    def ai_step(self) -> None:
+        """The whole AI desk step. An exception is logged, remembered (/health and /aitrader status show it, and the owner
+        gets one message a day) and never reaches the main desk."""
+        desk = getattr(self, "ai_desk", None)
+        if desk is None:
+            return
+        try:
+            desk.step()
+        except Exception as e:  # noqa: BLE001 - the AI desk must never stop or alter the main desk
+            # the log gets the exception's type and message with the desk's keys taken out and no traceback (a traceback
+            # prints the message, and a message can quote a request that held a key), plus where it happened
+            try:
+                text = desk.describe(e)
+            except Exception:  # noqa: BLE001
+                text = type(e).__name__
+            log.error("The AI desk's step failed: %s", text)
+            try:
+                desk.note_error(e)   # remembers it for /health and /aitrader status; one owner message a day
+            except Exception as e2:  # noqa: BLE001 - not even a failure to record the failure may reach the main desk
+                log.error("The AI desk could not record its own error: %s", type(e2).__name__)
+
+    def _main_cycle(self) -> list[dict]:
         if self.base.trend:
             return self._trend_cycle()
         summary: list[dict] = []

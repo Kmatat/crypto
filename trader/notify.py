@@ -64,22 +64,24 @@ class Telegram:
             log.warning("Telegram send failed: %s", self.redact(e))
             return False
 
-    def send_long(self, text: str) -> bool:
-        """A long text (a review, a report) as several messages, split on line breaks."""
+    def send_long(self, text: str, silent: bool = False) -> bool:
+        """A long text (a review, a report) as several messages, split on line breaks. `silent` as in send(); it is passed on
+        only when it is set, so a caller that never asks for it calls send() exactly as before."""
         ok, chunk, room = True, "", MAX_LEN - 100
+        extra = {"silent": True} if silent else {}
         for line in text.splitlines(keepends=True):
             while len(line) > room:
                 if chunk:
-                    ok &= self.send(chunk)
+                    ok &= self.send(chunk, **extra)
                     chunk = ""
-                ok &= self.send(line[:room])
+                ok &= self.send(line[:room], **extra)
                 line = line[room:]
             if len(chunk) + len(line) > room:
-                ok &= self.send(chunk)
+                ok &= self.send(chunk, **extra)
                 chunk = ""
             chunk += line
         if chunk.strip():
-            ok &= self.send(chunk)
+            ok &= self.send(chunk, **extra)
         return ok
 
     def send_once(self, key: str, text: str, every_hours: float = 6) -> bool:

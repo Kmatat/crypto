@@ -20,13 +20,14 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
-from . import trend
+from . import aidesk_report as ai_rep, aitrader as ai_logic, trend
 from .config import AI_BUDGET_CEILING_USD, ENV_PATH, PUBLIC_BASE_URL, ROOT, TESTNET_BASE_URL, Settings
 from .library_report import HELP_LINE as LIBRARY_HELP
 from .journal import Journal
@@ -48,8 +49,9 @@ from .notify import MAX_LEN, clean
 from .scorecard import CandleCache, checklist_scorecard, claude_scorecard, news_scorecard, scorecard_text
 from .updater import DESK_STARTED, HEARTBEAT, read_status, revision, version_string
 from .ai_router import ORDERS, AIRouter, is_ai_source
-from .health import (agents_text, diagnose_text, free_ai_line, health_text, pulse_text, since_iso, stuck_rule_for,
-                     trend_line, trend_state, write_json)
+from .aitrader import AI_DB_NAME
+from .health import (agents_text, ai_desk_on, diagnose_text, free_ai_line, health_text, pulse_text, since_iso,
+                     stuck_rule_for, trend_line, trend_state, write_json)
 
 log = logging.getLogger("trader")
 
@@ -78,6 +80,7 @@ HELP_TEXT = (
     + LIBRARY_HELP + "\n"
     "/aibudget [usd] - Claude's daily budget and where it went today; /aibudget 3 sets $3 a day, /aibudget default resets\n"
     "/ai [free-first|claude-first|default] - which AI answers first (the free AI or Claude), and the free AI's day\n"
+    + ai_rep.HELP_LINE + "\n"
     "/notes - the desk's notebook as a zip: strategies, trades, diary and results in Markdown, ready to give to Claude\n"
     "/review - Claude reads the notebook and writes a plain-language review (uses a little of the AI budget)\n"
     "/version - which code version is running, and whether a newer one exists\n"
@@ -109,9 +112,11 @@ def trades_trend(bot) -> bool:
     return bool(getattr(getattr(bot, "base", None), "trend", False))
 
 
-def help_text(s: Settings) -> str:
+def help_text(s: Settings, ai_on: bool | None = None) -> str:
     """The command list. With the daily trend rule it lists only what works with it: the lab, the playbook and the
-    strategy cards belong to the hourly strategy."""
+    strategy cards belong to the hourly strategy. `ai_on`: whether the AI desk is switched on RIGHT NOW (from the
+    settings file or from Telegram); None reads the settings file's AI_TRADER only. It changes one line of the /aibudget
+    note, so that text is true whichever way the owner switched the AI desk on."""
     if not s.trend:
         return HELP_TEXT
     g, sma = GOALS_TREND, trend.params(s)[0]
@@ -132,7 +137,10 @@ def help_text(s: Settings) -> str:
         "/notes - the desk's notebook as a zip: trades, diary and results in Markdown, ready to give to Claude\n"
         "/review - Claude reads the notebook and writes a plain-language review ("
         + ("uses a little of the AI budget" if s.use_claude else "needs Claude, which desk setup adds") + ")\n"
-        "/aibudget [usd] and /ai - Claude's budget and the AI settings (only /review uses AI with the trend rule)\n"
+        "/aibudget [usd] and /ai - Claude's budget and the AI settings ("
+        + ("with the trend rule only /review and the AI desk use AI" if (s.ai_trader == "paper" if ai_on is None else ai_on)
+           else "only /review uses AI with the trend rule") + ")\n"
+        + ai_rep.HELP_LINE + "\n"
         "/version - which code version is running, and whether a newer one exists\n"
         "/setup - change the strategy, coins, risk level, budget, trading mode or timing from your phone\n"
         "/update - install the latest code now (it is tested first; the desk restarts itself)\n"
@@ -344,6 +352,8 @@ def maybe_daily_report(bot: Orchestrator, tg: Telegram, s: Settings) -> None:
     if card := scorecard_block(bot, bot.journal):
         text += "\n\n" + card
     bot.notes.refresh(bot.last_price, scorecard=card)  # the notebook's PERFORMANCE.md carries today's scorecard
+    if block := ai_daily_block(bot):   # the AI desk's practice account, only while it is on, halted or holding positions
+        text += "\n\n" + block
     if tg.send(text):
         bot.journal.set("last_daily_report", today)
 
@@ -527,6 +537,132 @@ def single_instance(db_path: str):
     return fh
 
 
+# ---------------------------------------------------------------- the AI desk (1.10.0): practice money, off by default
+def ai_daily_block(bot) -> str | None:
+    """The AI desk's line for the daily report: only while it is on, halted or holding positions (None otherwise, so a
+    desk that never used it reports exactly as before)."""
+    desk = getattr(bot, "ai_desk", None)
+    if desk is None:
+        return None
+    try:
+        return ai_rep.daily_block(desk.snapshot(main_journal=bot.journal))
+    except Exception as e:  # noqa: BLE001 - the report must never fail because of the AI desk
+        log.error("The AI desk's line for the daily report failed: %s", desk.describe(e))
+        return None
+
+
+def with_main_journal(bot, fn):
+    """Run `fn` with a connection of its own to the MAIN journal: the Telegram thread never shares the trading thread's."""
+    path = bot.journal.path
+    if path == ":memory:":
+        return fn(bot.journal)
+    j = Journal(path, bot.base.starting_balance)
+    try:
+        return fn(j)
+    finally:
+        j.db.close()
+
+
+def ai_failure_text(bot, exc: BaseException) -> str:
+    """An exception as the AI desk's logs show it: type and message with the desk's keys taken out, no traceback. Never
+    raises (a stand-in desk without an AI desk gets just the exception's type)."""
+    try:
+        return bot.ai_desk.describe(exc)
+    except Exception:  # noqa: BLE001
+        return type(exc).__name__
+
+
+AI_BUSY = "🤖 The AI desk's file is busy at this moment (the desk is writing to it). Try again in a minute."
+
+
+def aitrader_command(bot, arg: str = "") -> str:
+    """/aitrader on|off|status|resume (status is the default). Answers from the Telegram thread: it takes no trade lock,
+    makes no price download and no Claude call, and creates no file except when the owner says `on`. Anything else than
+    the four words (and nothing) gets the usage line and changes nothing. The AI itself never sees any of this."""
+    desk = getattr(bot, "ai_desk", None)
+    if desk is None:
+        return "🤖 This desk has no AI desk."
+    word = (arg or "").strip().lower()
+    if word not in ("", "status", "on", "off", "resume"):
+        return ai_rep.USAGE
+    try:
+        if word in ("", "status"):
+            return ai_rep.status_text(with_main_journal(bot, lambda mj: desk.snapshot(main_journal=mj)))
+        if word in ("on", "off"):
+            return ai_rep.switch_reply(desk.set_switch(word), no_key=bot.llm is None,
+                                       cost=ai_logic.cost_range(getattr(bot.base, "claude_model", "")))
+        return ai_rep.resume_reply(desk.request_resume())
+    except sqlite3.Error as e:   # a busy or unreadable file is not "never switched on"
+        log.warning("/aitrader %s: the AI desk's file could not be used: %s", word or "status", desk.describe(e))
+        return AI_BUSY
+    except Exception as e:  # noqa: BLE001 - say so; the main desk is unaffected
+        text = desk.describe(e)      # the keys are taken out of what is logged AND of what the owner is told
+        log.error("/aitrader failed: %s", text)
+        return f"🤖 The AI desk could not answer: {text} (the main desk is unaffected)."
+
+
+def ai_handlers(bot, tg=None) -> dict:
+    """The Telegram handler for /aitrader. It is registered with the other owner commands, so it has the same
+    authorisation: Telegram.handle ignores every chat that is not the owner's before any handler runs."""
+    def aitrader_now(arg: str = "") -> str:
+        text = aitrader_command(bot, arg)
+        if tg is not None and len(text) > MAX_LEN - 100:   # a long status: several messages, split on line breaks
+            tg.send_long(text)
+            return ""
+        return text
+    return {"/aitrader": aitrader_now}
+
+
+def maybe_ai_messages(bot, tg) -> None:
+    """Send the AI desk's waiting messages (its first message, the daily round, a failed day, a halt). They wait in the AI
+    journal until sent, so a restart or a failed send loses none; a send that succeeds and then crashes before the mark
+    is repeated (at-least-once). Main-loop thread only: the outbox is rewritten as a whole. With Telegram off they wait
+    (the newest 30 are kept)."""
+    desk = getattr(bot, "ai_desk", None)
+    if desk is None or not tg.enabled:
+        return
+    for m in desk.pending_messages():
+        if not tg.send_long(m["text"], silent=bool(m.get("silent"))):
+            return   # tried again at the next check, in the same order
+        desk.mark_sent(m["id"])
+
+
+def send_ai_backup(bot, tg, week: str) -> None:
+    """The AI desk's own file goes with the weekly backup, but only when it exists: a desk that never used the AI desk
+    sends exactly what it always did."""
+    desk = getattr(bot, "ai_desk", None)
+    if desk is None or desk.path() == ":memory:" or not desk.exists():
+        return
+    source = Path(desk.path())
+    target = source.with_name(f"ai-backup-{week}.db")
+    try:
+        src = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            with sqlite3.connect(target) as dest:
+                src.backup(dest)
+        finally:
+            src.close()
+        tg.send_document(target, f"📦 Weekly backup of the AI desk's practice account ({week}): the evidence of the "
+                                 "experiment. Keep it somewhere safe.")
+    except (sqlite3.Error, OSError) as e:
+        log.warning("AI desk backup failed: %s", desk.describe(e))
+    finally:
+        target.unlink(missing_ok=True)
+
+
+def archive_ai_book(db_path: str) -> Path | None:
+    """`desk reset` starts the main desk's record again; the AI desk's pass mark compares its account with the main desk
+    over the same days, so its file is put aside too (as ai_desk-<time>.db, which the next AI desk counts as an earlier
+    attempt) and the experiment starts again from zero. Returns the new name, or None when there was no AI file."""
+    book = Path(db_path).with_name(AI_DB_NAME)
+    if not book.exists():
+        return None
+    kept = book.with_name(f"ai_desk-{dt.datetime.now():%Y%m%d-%H%M%S}.db")
+    book.rename(kept)
+    book.with_suffix(".lock").unlink(missing_ok=True)
+    return kept
+
+
 def weekly_backup(bot: Orchestrator, tg: Telegram) -> None:
     """Once a week, send a copy of the journal to the owner's phone: the demo's evidence should not live
     only on one free server that may be reclaimed."""
@@ -542,6 +678,7 @@ def weekly_backup(bot: Orchestrator, tg: Telegram) -> None:
             bot.journal.set("last_backup_week", week)
             send_notebook(bot, tg, f"📒 Weekly notebook ({week}): the same facts as Markdown, for you or for Claude. "
                                    "Start with README.md inside.")
+            send_ai_backup(bot, tg, week)
     except (sqlite3.Error, OSError) as e:
         log.warning("Journal backup failed: %s", e)
     finally:
@@ -726,7 +863,12 @@ def ai_budget(bot: Orchestrator, j: Journal, arg: str = "") -> str:
     llm = bot.llm
     free = getattr(bot, "free_ai", None)
     trend_mode = trades_trend(bot)   # the daily trend rule asks no AI about trades: only /review spends
+    ai_on = ai_desk_on(bot)          # the AI desk (practice money) also asks Claude, once a day
     if not llm:
+        if ai_on:
+            return ("Claude is not configured on this desk (no API key), so there is no AI bill. The AI desk (practice "
+                    "money) is switched on and will say every day that it cannot decide without Claude; "
+                    "/aitrader off switches it off.")
         if trend_mode:
             return ("Claude is not configured on this desk (no API key), so there is no AI bill. The daily trend rule "
                     "asks no AI about trades; only /review would use Claude.")
@@ -734,7 +876,8 @@ def ai_budget(bot: Orchestrator, j: Journal, arg: str = "") -> str:
             return ("Claude is not configured, so there is no AI bill: the free AI answers within its daily allowance.\n"
                     + free_ai_line(free))
         return "Claude is not configured on this desk (no API key), so there is no AI budget. The free rules decide."
-    note = " With the daily trend rule only /review uses Claude." if trend_mode else ""
+    note = (" With the daily trend rule only /review and the AI desk (practice money) use Claude." if ai_on else
+            " With the daily trend rule only /review uses Claude.") if trend_mode else ""
     arg = arg.strip().lower().lstrip("$")
     if arg in ("default", "reset"):
         j.set("ai_budget_override", None)
@@ -759,17 +902,21 @@ def ai_budget(bot: Orchestrator, j: Journal, arg: str = "") -> str:
                 f"now and after restarts; /aibudget default goes back to the settings file.") + note
     by = llm.by_caller or {}
     cap = llm.effective_daily_budget()
-    used_up = ("/review waits until then" if trend_mode else
+    used_up = (("/review and the AI desk wait until then" if ai_on else "/review waits until then") if trend_mode else
                "the free AI, then the free rules, answer" if free else "free rules")
     lines = ["💸 Claude's budget: " + (f"${cap:.2f} a day" if cap else "no daily cap") + f" on {llm.model}; "
              f"spent today ${llm.spent_today:.2f}"
              + ((" (used up until 00:00 UTC: " + used_up + ")") if llm.budget_hit else "")]
     if trend_mode:
-        lines.append("The daily trend rule asks no AI about trades: only /review uses Claude.")
+        lines.append("The daily trend rule asks no AI about trades: only /review uses Claude."
+                     + (" The AI desk (practice money) also asks Claude once a day." if ai_on else ""))
+    elif ai_on:
+        lines.append("The AI desk (practice money) also asks Claude once a day.")
     if j.get("ai_budget_override"):
         lines.append(f"Set by you with /aibudget on {j.get('ai_budget_override')['set_at'][:10]}.")
     for name, label in (("news", "News"), ("decision", "Buy/sell decisions"), ("scout", "Coin scout"),
-                        ("research", "Strategy research"), ("review", "Reviews")):
+                        ("research", "Strategy research"), ("review", "Reviews"),
+                        ("aitrader", "AI desk (practice money)")):
         c = by.get(name) or {}
         if c.get("calls"):
             lines.append(f"• {label}: {c['calls']} calls, ${c['usd']:.2f}")
@@ -797,7 +944,7 @@ def ai_command(bot: Orchestrator, j: Journal, arg: str = "") -> str:
             return ("The AI order (free-first or claude-first) applies to the hourly strategy (STRATEGY=hourly): nothing "
                     "changed. The daily trend rule asks no AI about trades; only /review uses Claude.")
         lines = ["🤖 The desk's AIs", "The daily trend rule asks no AI about trades: the rule decides alone. Only /review "
-                 "uses Claude."]
+                 "uses Claude" + (", and the AI desk (practice money) once a day." if ai_desk_on(bot) else ".")]
         if claude:
             budget = claude.effective_daily_budget()
             lines.append(f"Claude ({claude.model}): ${claude.spent_today:.2f} spent today "
@@ -981,6 +1128,8 @@ def start_summary(bot: Orchestrator, s: Settings) -> dict:
         ai = (" first, then ".join(ais) + ", then the built-in rules") if ais else "built-in rules"
         pace = f"every {s.cycle_minutes} min" + (
             f" (the AI may adjust it between {s.min_check_minutes} and {s.max_check_minutes})" if ais else "")
+    if ai_desk_on(bot):   # the AI desk (practice money) asks Claude once a day, whatever the main strategy is
+        ai += "; the AI desk (practice money) asks Claude once a day"
     coins = ", ".join(s.symbols) + (f" + scout picks (up to {s.max_coins} coins)" if bot.scout else "")
     return {"mode": mode, "strategy": strategy, "ai": ai, "pace": pace, "coins": coins}
 
@@ -1016,7 +1165,7 @@ def cmd_run(s: Settings, args) -> None:
             bot.journal.set("last_daily_report", dt.datetime.now(dt.timezone.utc).date().isoformat())
         tg.send(f"🚀 Trading desk started (version {version_string()})\nMode: {mode}\n"
                 + (f"Strategy: {strategy}\n" if strategy else "") + f"AI: {ai}\nCoins: {coins}\n"
-                f"Budget: ${s.starting_balance:,.0f} · checks {pace}\n\n{help_text(s)}")
+                f"Budget: ${s.starting_balance:,.0f} · checks {pace}\n\n{help_text(s, ai_desk_on(bot))}")
         if notices:
             tg.send("\n\n".join(notices))
 
@@ -1391,8 +1540,9 @@ def cmd_run(s: Settings, args) -> None:
                                                                      tags=chart_tags())),
             "/watchlist": lambda: with_journal(s, lambda j: trend_watchlist_text(s, j) if s.trend else
                                                watchlist_text(j.get("watchlist") or default_watchlist(s))),
-            "/help": lambda: help_text(s),
-            "/start": lambda: help_text(s),
+            "/help": lambda: help_text(s, ai_desk_on(bot)),
+            "/start": lambda: help_text(s, ai_desk_on(bot)),
+            **ai_handlers(bot, tg),   # /aitrader: the AI desk (practice money); same owner-only handling as the rest
         })
 
     limit = 1 if args.once else args.cycles
@@ -1434,6 +1584,10 @@ def cmd_run(s: Settings, args) -> None:
                 maybe_trend_summary(bot, tg)
             except Exception:  # noqa: BLE001 - reporting must never stop trading
                 log.exception("Daily trend summary failed")
+            try:
+                maybe_ai_messages(bot, tg)   # the AI desk's waiting messages (nothing to send unless it is in use)
+            except Exception as e:  # noqa: BLE001 - reporting must never stop trading
+                log.error("The AI desk's messages failed: %s", ai_failure_text(bot, e))
             if bot.scout_update and (bot.scout_update["added"] or bot.scout_update["removed"]):
                 tg.send(scout_message(bot.scout_update))
             if bot.pace["minutes"] != last_minutes:
@@ -1458,7 +1612,9 @@ def cmd_run(s: Settings, args) -> None:
                 why = (f" That cap is {s.ai_pct_month():g}% a month of your ${s.starting_balance:,.0f} starting balance."
                        if bot.llm.pct_daily_budget and cap == bot.llm.pct_daily_budget else "")
                 why += " Send /aibudget to see where it went or raise it."
-                after = ("Only /review uses Claude in trend mode; it waits until 00:00 UTC." if s.trend else
+                after = (("Only /review and the AI desk use Claude in trend mode; they wait until 00:00 UTC."
+                          if ai_desk_on(bot) else "Only /review uses Claude in trend mode; it waits until 00:00 UTC.")
+                         if s.trend else
                          "The free AI answers within its daily allowance, then the built-in rules, until 00:00 UTC."
                          if bot.free_ai else "The agents use the free built-in rules until 00:00 UTC.")
                 tg.send_once("ai-budget", f"💸 Claude's daily budget (${cap:.2f}) is used up. {after}{why}", every_hours=12)
@@ -1560,6 +1716,9 @@ def main() -> None:
             raise SystemExit(f"Still holding {', '.join(open_positions)}, possibly with live stop orders on the "
                              "exchange. Sell first (or wait for the desk to), or run:  desk reset --force")
         print(f"Old journal saved as {archive_journal(Path(s.db_path)).name}. The next run starts fresh.")
+        if (kept := archive_ai_book(s.db_path)):
+            print(f"The AI desk's practice account was put aside too, as {kept.name}: its pass mark compares it with the "
+                  "main desk over the same days, so the AI experiment starts again from zero when it is next switched on.")
         return
     cmd_run(s, args)
 

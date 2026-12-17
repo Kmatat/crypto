@@ -201,6 +201,158 @@ pair always needs a take-profit price; so the desk sets it at 1.9x the price and
 comes within 30% of it. It is a placeholder, not a target. And if a coin only supports stop-limit orders, Binance
 also refuses a stop that far below the price; the desk then watches that position itself every 5 minutes.
 
+## The AI desk: an AI that trades paper money
+
+**Why it exists.** The daily trend rule above is a crash-avoider: while every coin sits below its average it holds
+cash, correctly, for weeks. A desk that shows no win after a long run is not good enough, so 1.10.0 lets the AI try to
+trade, as a **controlled experiment with the pass mark fixed in advance**. It is not a promise of profit (no strategy
+can promise one) and it is **off by default**: with the default settings the main desk does exactly what it did before.
+
+**What it is.** A second, separate **practice account** (default $5,000, `AI_TRADER_BALANCE_USD`) with its own file
+`ai_desk.db` next to the main journal, its own simulated broker, and its own loss brakes measured from its own start.
+Your main desk is not touched: its money, positions, orders, brake, daily decisions and reports stay as they are.
+Once a day, at the first check after 00:00 UTC, the desk works out numbers from the finished daily prices and asks Claude,
+for each coin you watch, **BUY, SELL or HOLD** with a confidence and a short reason in plain English. The AI can only
+**open long positions** (no shorting, no borrowing). The same Risk Manager as the main desk decides whether each buy
+happens, how big it is and where its stop-loss sits, and the desk (never the AI) checks the stops at every check.
+Nothing goes to any exchange: no real order, no new key, no new service. There is no live setting at all.
+
+**What the AI sees, and what it cannot do.** Only numbers the desk computes from finished daily prices: per coin the
+close, the change over 1, 7, 30, 60 and 90 days, the distance from the 20-, 50-, 100- and 200-day averages, the
+30-day swing, the daily range, the distance from the 20- and 60-day high and low, and the state of the slow trend
+rule (on or off, days since it changed; shown as that rule's state, for reference only); Bitcoin's picture; and its
+own account: open positions, closed trades so far as numbers, cash, equity and the drop from its peak. **No news, no
+headlines, no text from outside, and none of its own earlier words**: this first version has no channel through which
+hostile text could make it buy. It is told that staying in cash is a valid and often right decision, that a round trip
+costs about 0.3% (0.1% fee each side plus 0.05% slippage each side, which the practice broker really charges), that
+protecting capital comes first and that the numbers are data. It gets no profit target and no pressure to trade; a
+test fails the build if its prompt ever contains such words. It **cannot change any limit, setting, budget, mode or
+coin**: its answer is checked by code (unknown coins dropped, one action per coin, confidence held between 0 and 1,
+its words trimmed and shown only as text, an unusable answer counts as no answer), and nothing but those checked
+fields ever leaves it.
+
+**The daily round, and what happens when it fails.** One round per UTC day, at the first check after 00:00 UTC, on
+finished daily candles only (the desk waits up to an hour for a coin whose candle is not there yet). A round may only
+start in the **first 6 hours** of the UTC day. One Claude call a day, **no retry**, saved before it is made, so a
+restart never makes a second call and never buys twice. Switching the AI desk off, a halt or the end of the day cancels
+a round that is half way, for good. If the AI desk **cannot decide** (no Claude key, the daily AI budget used up, the
+call failed, a price figure missing for every coin or the answer was unusable) there are **no new buys that day**, open
+positions keep their stops, and you get **one clear message that day** saying why. It never falls back to rules.
+`/aitrader status` and `/health` say it too. The first round after switching on waits for the next 00:00 UTC. Each
+day's round is one Telegram message: per coin what the AI did and why (always marked as the AI's words), what the Risk
+Manager refused or resized and why, the account, the change since the last round and the AI's cost. The message is
+called "the round of <day>" and the day is the day of the finished daily price it was decided on.
+
+**Days that are lost are not made up.** If the desk was not running in those 6 hours (stopped, halted, switched off or
+restarting), that day is **missed**: there is no catch-up later, and `/aitrader status` shows it as missed.
+A round that was started but not finished when its day ended is **expired**, also with no catch-up. Missed and expired
+days count as days that were **not decided**, and they count against the 80% rule in the pass mark below. A round that
+was carried out but whose message or bookkeeping a crash interrupted is finished and counted once when the desk comes
+back; it is never decided twice. An error in the AI step and a failed round are two separate messages, so a failure
+reason is never hidden behind an error line.
+
+**If the Claude call is slow.** The AI desk's one call is made inside the main desk's check, under the same lock that
+the main desk's trade step uses, so a slow call can delay the main desk's next check. The desk itself never asks Claude a
+second time (it is still one answer); only the connection library may re-send that one request when it did not get
+through, waiting up to 120 seconds each time and at most 4 times in all, so the worst case is about 8 minutes, once a day. No stop is missed because of it:
+a stop that was emulated is worked out from 1-minute prices since the position was opened, not only from the minute the
+check runs. If the stop check itself cannot be read (the network is down), the desk says so in an error message, and
+sells at once any position whose live price is already under its stop.
+
+**What it costs.** One call a day of about 2,000 tokens of numbers in (the desk budgets 3,000 to be safe) and 300 to
+700 out. At the desk's own price table and its default model that is **about $0.01-$0.07 a day, typically about $0.03 (about $1 a month), at most about
+$0.33 on a day the AI thinks very long**. A cheaper model costs a fraction of that. That is an estimate from the price
+table, not a measurement: the real spend is in every round message and in `/aibudget`. The calls count in the daily AI
+budget (`AI_DAILY_BUDGET_USD`) like every other Claude call. The AI desk keeps its own bill in its own file and sets it
+against its own account; it is **not** added to the "AI cost" lines of the main desk's reports.
+
+**Switching it on and off.** `AI_TRADER=off` (default) or `AI_TRADER=paper` in the settings file (`desk setup` leaves
+it alone; the phone `/setup` cannot change it), or on Telegram, from your own chat only, like the other owner
+commands: `/aitrader on`, `/aitrader off`, `/aitrader status` (also what plain `/aitrader` does) and
+`/aitrader resume`. The first message after switching on prints the cost, the pass mark, the limits and what to expect.
+**Off** means no new rounds and no new buys; open practice positions are **not sold**, their stops keep watching them
+until they close on their own rules, and the AI is not asked about them. Anything else typed after `/aitrader` gets the
+usage line and changes nothing.
+
+**Limits in force.** The AI book uses your limits as they were when it started, copied once (up to
+`MAX_POSITION_PCT` of the account in one coin, `MAX_OPEN_POSITIONS` positions, `MIN_CONFIDENCE`, the ATR stop and
+take-profit, the trailing stop, 1% risk per trade); a later edit of your settings does not move them and
+`/aitrader status` says when they differ. Two limits are fixed in the code, whatever you edit: the daily loss brake
+(3%) and the overall loss brake (10% below the AI book's own start). Be realistic about the scale: the number of slots
+times the cap per coin is the most of the account that is ever in coins, and the first message and `/aitrader status`
+print it for the limits in force. With the default limits (3 slots of 10%) that is 30%, so a good run is **a few percent
+of the account, not a fortune**. With the trend setup (8 slots of 10%) up to **80%** of the account can be in coins at
+once: the account can then gain **or lose tens of percent**, and the stop rule (a loss of 15% ends the experiment) is a
+live possibility, not a formality. A "few percent" is true only when about 30% or less can be in coins. The real protections are the cap per coin, the limit on open positions, a stop on every position, the
+overall brake on new buys and the stop rule below. The daily 3% brake is on but can rarely act, because the AI decides
+right after midnight; the overall brake works only on new buys. The practice stops fill a little under the stop price
+(0.2% slippage), but a fast crash that goes far past a stop is filled optimistically, as it is for the main desk.
+
+**What the desk does with the AI's words.** Its short reason is shown to you as text and nothing else, and it is
+cleaned first so that it can never become something you could tap or that a chat program could act on: a slash
+becomes a hyphen (so a `/command` cannot appear), any word with an `@` or a `#` in it, any web address (a word with a dot
+between letters, an address of digits, or a start such as `http:` or `tg:`) is replaced by `[removed]`, every kind of
+quotation mark becomes a plain apostrophe, control and invisible characters are dropped, and the reason is cut to 200
+characters. If the AI lists the same coin twice, the desk treats that coin as HOLD and says so in the round message.
+
+**The stop rule.** When the AI book's equity falls to **85% of its start**, the desk sells everything in that book,
+**halts** it and tells you. Only your `/aitrader resume` restarts it: the stop moves to 85% of the account at that
+moment, the overall brake still counts from the original start (so buys stay refused until its own rules allow them),
+and the experiment can **no longer pass** (a pass needs "never halted").
+
+**The pass mark, fixed before the first AI trade** (in `trader/aitrader.py`; the verdict is worked out by code, never
+by the AI, and the first final verdict is kept as the verdict of record):
+
+| Test | Needed |
+|---|---|
+| Evidence | **12 weeks** with a decision (84 days) **and 30 closed trades**; before that the verdict is TOO EARLY |
+| Ended above its start after paying the AI's bill | return after the bill above 0 |
+| Beat the main desk over the same days | return above your main desk's return from the AI book's first day |
+| Profit factor after fees | **1.3** or more |
+| Worst drop | at most **10%** |
+| Never halted | the stop rule never fired |
+
+All five must hold for **PASS**; otherwise **NOT PROVEN**, naming each failed test. Profit factor means the money won on
+winning trades divided by the money lost on losing trades. Every figure is compared unrounded. The verdict also needs
+at least 80% of the days gone by to have been decided (see the days that are lost, above); until the evidence is in,
+the verdict is **TOO EARLY** and it says what is still missing. After **26 weeks** with fewer than 30 closed trades the
+verdict is **INACTIVE** (it traded too little to judge), whatever the number of decided days. **NOT ENOUGH DAYS DECIDED**
+is an addition to those rules, made after the first draft of the pass mark: after 26 weeks with 30 or more closed trades
+but fewer than 80% of the days decided, the verdict says so, and it is final. Until 26 weeks have passed, a low share of
+decided days only keeps the verdict at TOO EARLY, so the desk can still recover. A book that was halted by the stop rule
+has already failed "never halted": once the evidence is in it is NOT PROVEN, naming that mark, and before that it is
+shown as TOO EARLY, INACTIVE or NOT ENOUGH DAYS DECIDED with the same remark. It can never be PASS. The scoreboard in `/aitrader status` lines the AI book
+up against the main desk, Bitcoin held, the 8 tested coins held and cash, over the same days and after fees and the AI's
+bill, with the plausible range of its win rate; beating Bitcoin hold or the 8-coin hold is shown for information and is
+not part of the pass mark. The holds are measured to the latest round's close and are charged the buying cost only (the
+AI's own sales are charged both ways).
+
+**What a result would and would not prove.** A PASS means it met marks set in advance in one market over about 12
+weeks. That is **evidence, not proof of skill**: a trader with no skill at all passes marks like these roughly one time
+in ten to one time in five (an estimate from a coin-flip simulation of 30 trades of 10% of the account, 0.3% cost and wins or
+losses of 4% to 9%; the real figure depends on how the AI trades). When your main desk is itself in cash, "beat the main desk" means
+little more than "above zero". A long stretch in cash is not a failure and not a result either. A public contest in
+2025 (reported: 17 days, real money, leveraged crypto futures) saw 4 of 6 AI models lose 31-63%; that is not
+comparable with an account that cannot borrow or short, but it is a reminder that an AI is no safe bet.
+
+**What to expect.** Long-only means that **while every coin is below its average the AI will mostly hold cash**, on
+many days all of it. That is allowed. A buy needs a confidence of at least `MIN_CONFIDENCE` (0.60 by default), which also
+keeps trades few. Thirty closed trades inside 26 weeks are reachable only if the AI trades actively: a mostly-cash AI
+ends **INACTIVE**, and that is an answer, not a failure of the code.
+
+**Restarting the experiment.** Stop the desk (`desk stop`), rename `ai_desk.db` to `ai_desk-old.db` in the same folder,
+start the desk. The next AI desk counts the earlier file as an earlier attempt and says so in its first message: a
+restart voids the pass mark of the one before. Do not delete the file while the desk is running (the desk then reports
+an error and starts a new experiment at its next check). `desk reset` puts the AI file aside together with the main
+journal, because the comparison with the main desk needs the same days. The weekly backup also sends the AI desk's file
+when it exists.
+
+**What it changes on the main desk.** Nothing by default. With the AI desk on, the only thing the two share is the
+daily AI budget: the existing daily meter (`ai_spend`) also counts the AI desk's call. The AI step runs after the main
+desk's own check, inside its own error handling; an error in it is logged, shown in `/health` and `/aitrader status`,
+and never stops or alters the main desk. `/health` gains one line and the daily report one paragraph, only while the
+AI desk is on, halted or holding positions.
+
 ## Measuring the strategy before trusting it
 
 **The daily trend rule:** `python -m trader backtest --strategy trend --days 1000` (on the server
@@ -942,6 +1094,9 @@ trader/
   agents/memory.py  the post-mortem & memory agent: the context at each buy, the causes, the statistics, the memory rule
   postmortem_report.py  its texts: /postmortem, POSTMORTEM.md, the checklist line (python -m trader postmortem)
   macro_history.json   the listed US releases from November 2024 to July 2026 (for the replay; the event study never reads it)
+  aitrader.py       the AI desk's pure logic: the pass mark, what the AI sees, how its answer is checked, the verdict
+  aidesk.py         the AI desk: its own practice account (ai_desk.db), the daily round, stops, stop rule, outbox
+  aidesk_report.py  its texts: the first message, the daily round, /aitrader status, the /health line
 deploy/
   FREE_SERVER_GUIDE.md  click-by-click guide for a free 24/7 server
   setup.sh          one-command server installer

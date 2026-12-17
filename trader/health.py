@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import os
 from pathlib import Path
 
 from .journal import Journal
 from .notify import clean
 from .strategy import StrategyCard, thresholds_line
+
+log = logging.getLogger(__name__)
 
 CHECKLIST = "master traders' checklist:"
 STUCK_MIN_SIGNALS = 20
@@ -453,6 +456,35 @@ def agents_text(bot, j: Journal, days: float = 7) -> str:
     return "\n\n".join(parts)
 
 
+# ---------------------------------------------------------------- the AI desk in /health and the other texts
+def ai_desk_on(bot) -> bool:
+    """True while the AI desk (1.10.0) is switched on, that is, while it asks Claude once a day. Used to keep the older
+    texts that say 'only /review uses Claude' true: they change only when it is on. Never raises and creates nothing
+    (a desk without an AI desk, a stand-in desk in a test, an unreadable file: False)."""
+    desk = getattr(bot, "ai_desk", None)
+    if desk is None:
+        return False
+    try:
+        return desk.state()[0] == "on"
+    except Exception as e:  # noqa: BLE001 - a text must never fail because of the AI desk
+        log.warning("Could not read the AI desk's state: %s", desk.describe(e))
+        return False
+
+
+def ai_desk_line(bot, j: Journal) -> str | None:
+    """The one /health line about the AI desk: only when it is on, halted, holding positions or in error (None otherwise,
+    so a desk that never used it reads exactly as before). `j` is the caller's own connection to the MAIN journal."""
+    desk = getattr(bot, "ai_desk", None)
+    if desk is None:
+        return None
+    try:
+        from .aidesk_report import health_line
+        return health_line(desk.snapshot(main_journal=j))
+    except Exception as e:  # noqa: BLE001 - the AI desk's trouble is never the main desk's
+        log.warning("Could not read the AI desk for /health: %s", desk.describe(e))
+        return None
+
+
 # ---------------------------------------------------------------- /health and the pulse
 def duration(seconds: float) -> str:
     return f"{seconds:.0f} s" if seconds < 90 else f"{seconds / 60:.1f} min"
@@ -511,9 +543,12 @@ def health_text(bot, j: Journal, version: str, started_at: str, update_status: d
         budget = bot.llm.effective_daily_budget()
         lines.append(f"Claude: ${bot.llm.spent_today:.2f} spent today" + (f" of ${budget:.2f}" if budget else "")
                      + (" (budget used up until 00:00 UTC)" if bot.llm.budget_hit else "")
-                     + (" (trend mode: only /review uses Claude)" if trend else ""))
+                     + ((" (trend mode: only /review and the AI desk use Claude)" if ai_desk_on(bot)
+                         else " (trend mode: only /review uses Claude)") if trend else ""))
     if getattr(bot, "free_ai", None):
         lines.append(free_ai_line(bot.free_ai) + (" (not used for trades in trend mode)" if trend else ""))
+    if (ai_line := ai_desk_line(bot, j)):   # only when the AI desk is on, halted, holding positions or in error
+        lines.append(ai_line)
     st = update_status or {}
     if st:
         lines.append(f"Updates: last check {ago(st.get('checked_at'))}, " + (st.get("last_result") or st.get("result") or "no result yet")
