@@ -19,6 +19,7 @@ import logging
 import os
 from pathlib import Path
 
+from .config import format_problem
 from .journal import Journal
 from .notify import clean
 from .strategy import StrategyCard, thresholds_line
@@ -458,7 +459,8 @@ def agents_text(bot, j: Journal, days: float = 7) -> str:
 
 # ---------------------------------------------------------------- the AI desk in /health and the other texts
 def ai_desk_on(bot) -> bool:
-    """True while the AI desk (1.10.0) is switched on, that is, while it asks Claude once a day. Used to keep the older
+    """True while the AI desk (1.10.0) is switched on, that is, while it asks Claude (once a day, or once an hour in a 1.11.0
+    hourly experiment: ai_rhythm says which). Used to keep the older
     texts that say 'only /review uses Claude' true: they change only when it is on. Never raises and creates nothing
     (a desk without an AI desk, a stand-in desk in a test, an unreadable file: False)."""
     desk = getattr(bot, "ai_desk", None)
@@ -469,6 +471,22 @@ def ai_desk_on(bot) -> bool:
     except Exception as e:  # noqa: BLE001 - a text must never fail because of the AI desk
         log.warning("Could not read the AI desk's state: %s", desk.describe(e))
         return False
+
+
+def ai_rhythm(bot) -> str:
+    """How often the AI desk asks Claude, in the owner's words: 'once an hour' for an hourly experiment, 'once a day' for a
+    daily one (the rhythm frozen in the experiment's start record; the setting while there is none). Never raises and creates
+    nothing: a desk without an AI desk, a stand-in desk in a test or an unreadable file reads 'once a day', the 1.10.0 wording."""
+    desk = getattr(bot, "ai_desk", None)
+    rhythm = getattr(desk, "rhythm", None)
+    if rhythm is None:
+        return "once a day"
+    try:
+        from .aidesk_report import ai_rhythm_text
+        return ai_rhythm_text(rhythm())
+    except Exception:  # noqa: BLE001 - a text must never fail because of the AI desk
+        log.warning("Could not read the AI desk's rhythm")
+        return "once a day"
 
 
 def ai_desk_line(bot, j: Journal) -> str | None:
@@ -516,9 +534,9 @@ def health_text(bot, j: Journal, version: str, started_at: str, update_status: d
     if trend:   # the daily trend rule decides once a day: when it last did, and whether today's decisions are late
         warning = trend_state(bot, j)["warning"]
         lines.append(trend_line(bot, j))
-    problems = bot.base.problems()
+    problems = bot.base.problems(ai_cost=ai_rhythm(bot) == "once an hour")
     for p in problems:
-        lines.append(f"🛑 Settings problem: {p}")
+        lines.append(format_problem(p))
     for m in bot.base.migrations:
         lines.append(f"🔧 Corrected at start: {m}")
     f = funnel(j, since_iso(24))
@@ -790,8 +808,8 @@ def diagnose_text(bot, j: Journal, days: float, replay=None) -> str:
     title = (f"🔎 Diagnosis, last {days:g} days" if days >= asked - 1e-9 else
              f"🔎 Diagnosis since the desk's record began {days * 24:.0f} h ago (asked: {asked:g} days)")
     lines = [title, *settings_lines(bot)]
-    for p in bot.base.problems():
-        lines.append(f"🛑 Settings problem: {p}")
+    for p in bot.base.problems(ai_cost=ai_rhythm(bot) == "once an hour"):
+        lines.append(format_problem(p))
     lines.append(f"\nDesk activity: {gaps['checks']} market checks"
                  + (f"; not checking for {gaps['down_hours']} h in {gaps['gaps']} gap(s), longest {gaps['longest'][1]} h from "
                     f"{gaps['longest'][0].replace('T', ' ')} UTC" if gaps["gaps"] else "; no gaps"))

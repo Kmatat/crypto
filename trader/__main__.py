@@ -18,6 +18,7 @@ import datetime as dt
 import fcntl
 import json
 import logging
+import math
 import os
 import signal
 import sqlite3
@@ -28,7 +29,8 @@ import time
 from pathlib import Path
 
 from . import aidesk_report as ai_rep, aitrader as ai_logic, trend
-from .config import AI_BUDGET_CEILING_USD, ENV_PATH, PUBLIC_BASE_URL, ROOT, TESTNET_BASE_URL, Settings
+from .config import (AI_BUDGET_CEILING_USD, AI_COST_NOTE, ENV_PATH, PUBLIC_BASE_URL, ROOT, TESTNET_BASE_URL, Settings,
+                     format_problem)
 from .library_report import HELP_LINE as LIBRARY_HELP
 from .journal import Journal
 from .notify import (Telegram, chart_daily_line, chart_text, pace_message, scout_message, trade_messages, trend_lines,
@@ -50,7 +52,7 @@ from .scorecard import CandleCache, checklist_scorecard, claude_scorecard, news_
 from .updater import DESK_STARTED, HEARTBEAT, read_status, revision, version_string
 from .ai_router import ORDERS, AIRouter, is_ai_source
 from .aitrader import AI_DB_NAME
-from .health import (agents_text, ai_desk_on, diagnose_text, free_ai_line, health_text, pulse_text, since_iso,
+from .health import (agents_text, ai_desk_on, ai_rhythm, diagnose_text, free_ai_line, health_text, pulse_text, since_iso,
                      stuck_rule_for, trend_line, trend_state, write_json)
 
 log = logging.getLogger("trader")
@@ -589,8 +591,10 @@ def aitrader_command(bot, arg: str = "") -> str:
         if word in ("", "status"):
             return ai_rep.status_text(with_main_journal(bot, lambda mj: desk.snapshot(main_journal=mj)))
         if word in ("on", "off"):
-            return ai_rep.switch_reply(desk.set_switch(word), no_key=bot.llm is None,
-                                       cost=ai_logic.cost_range(getattr(bot.base, "claude_model", "")))
+            result = desk.set_switch(word)
+            ctx = desk.switch_context()   # the rhythm of the running experiment (the setting only for a new one) and its cost
+            return ai_rep.switch_reply(result, no_key=bot.llm is None, cost=ctx["cost"], cadence=ctx["cadence"],
+                                       cost_hourly=ctx.get("cost_hourly"), coins=ctx.get("coins", 3), cap=ctx.get("cap", 0.0))
         return ai_rep.resume_reply(desk.request_resume())
     except sqlite3.Error as e:   # a busy or unreadable file is not "never switched on"
         log.warning("/aitrader %s: the AI desk's file could not be used: %s", word or "status", desk.describe(e))
@@ -625,6 +629,47 @@ def maybe_ai_messages(bot, tg) -> None:
         if not tg.send_long(m["text"], silent=bool(m.get("silent"))):
             return   # tried again at the next check, in the same order
         desk.mark_sent(m["id"])
+
+
+AI_WAKE_FLOOR_SECONDS = 60.0   # an AI-only wake is never closer than this to the last one (a stuck round must not spin under the lock)
+
+
+def ai_wake_in(bot, left: float) -> float | None:
+    """Seconds to wait until the AI desk's OWN step, when that comes before the main desk's next check (`left` seconds away);
+    None when the main check comes first or the AI desk wants no step (switched off, halted, a daily experiment, no file). An
+    hourly AI desk has to be looked at inside hh:01 to hh:44 of every hour, and the main desk's checks can be further apart
+    than that (its pace is up to an hour), so between two main checks the loop wakes only the AI desk. Never raises."""
+    fn = getattr(getattr(bot, "ai_desk", None), "next_wake_seconds", None)
+    if fn is None:
+        return None
+    try:
+        wake = fn()
+    except Exception:  # noqa: BLE001 - the main loop must never stop because of the AI desk
+        return None
+    if wake is None or not math.isfinite(wake):
+        return None
+    wait = max(AI_WAKE_FLOOR_SECONDS, float(wake))
+    return wait if wait < left else None
+
+
+def wait_for_next_check(stop, seconds: float, bot, run_ai_step, clock=time.monotonic) -> bool:
+    """Wait for the main desk's next check, `seconds` away; True when `stop` was set meanwhile. With no hourly AI desk this is
+    exactly the single `stop.wait(seconds)` the loop always made. With one, the wait is cut where the AI desk wants a step:
+    it runs `run_ai_step()` (only the AI desk's step and its messages: never a main check, never a change of the main desk's
+    pace or heartbeat) and then goes on waiting for the SAME main deadline, so the main desk's rhythm is what it was."""
+    deadline = clock() + seconds
+    first = True
+    while True:
+        left = seconds if first else deadline - clock()
+        if left <= 0:
+            return False
+        pause = ai_wake_in(bot, left)
+        if pause is None:
+            return stop.wait(left)
+        first = False
+        if stop.wait(pause):
+            return True
+        run_ai_step()
 
 
 def send_ai_backup(bot, tg, week: str) -> None:
@@ -863,7 +908,8 @@ def ai_budget(bot: Orchestrator, j: Journal, arg: str = "") -> str:
     llm = bot.llm
     free = getattr(bot, "free_ai", None)
     trend_mode = trades_trend(bot)   # the daily trend rule asks no AI about trades: only /review spends
-    ai_on = ai_desk_on(bot)          # the AI desk (practice money) also asks Claude, once a day
+    ai_on = ai_desk_on(bot)          # the AI desk (practice money) also asks Claude, once a day (or an hour)
+    rhythm = ai_rhythm(bot) if ai_on else "once a day"
     if not llm:
         if ai_on:
             return ("Claude is not configured on this desk (no API key), so there is no AI bill. The AI desk (practice "
@@ -909,9 +955,9 @@ def ai_budget(bot: Orchestrator, j: Journal, arg: str = "") -> str:
              + ((" (used up until 00:00 UTC: " + used_up + ")") if llm.budget_hit else "")]
     if trend_mode:
         lines.append("The daily trend rule asks no AI about trades: only /review uses Claude."
-                     + (" The AI desk (practice money) also asks Claude once a day." if ai_on else ""))
+                     + (f" The AI desk (practice money) also asks Claude {rhythm}." if ai_on else ""))
     elif ai_on:
-        lines.append("The AI desk (practice money) also asks Claude once a day.")
+        lines.append(f"The AI desk (practice money) also asks Claude {rhythm}.")
     if j.get("ai_budget_override"):
         lines.append(f"Set by you with /aibudget on {j.get('ai_budget_override')['set_at'][:10]}.")
     for name, label in (("news", "News"), ("decision", "Buy/sell decisions"), ("scout", "Coin scout"),
@@ -944,7 +990,7 @@ def ai_command(bot: Orchestrator, j: Journal, arg: str = "") -> str:
             return ("The AI order (free-first or claude-first) applies to the hourly strategy (STRATEGY=hourly): nothing "
                     "changed. The daily trend rule asks no AI about trades; only /review uses Claude.")
         lines = ["🤖 The desk's AIs", "The daily trend rule asks no AI about trades: the rule decides alone. Only /review "
-                 "uses Claude" + (", and the AI desk (practice money) once a day." if ai_desk_on(bot) else ".")]
+                 "uses Claude" + (f", and the AI desk (practice money) {ai_rhythm(bot)}." if ai_desk_on(bot) else ".")]
         if claude:
             budget = claude.effective_daily_budget()
             lines.append(f"Claude ({claude.model}): ${claude.spent_today:.2f} spent today "
@@ -1096,9 +1142,10 @@ def start_checks(bot: Orchestrator, s: Settings) -> list[str]:
     bot.apply_champion()
     if bot.champion_note:
         out.append(f"🔧 Strategy in force updated because {bot.champion_note}.")
-    for p in s.problems():
-        out.append(f"🛑 Settings problem: {p}. Fix it with `desk setup` on the server.")
-        bot.journal.event("error", f"Settings problem: {p}")
+    for p in s.problems(ai_cost=ai_rhythm(bot) == "once an hour"):   # a running daily AI experiment has no hourly cost to warn about
+        out.append(format_problem(p, ". Fix it with `desk setup` on the server."))
+        if not p.startswith(AI_COST_NOTE):   # a cost note is information, not an error: no error row for it
+            bot.journal.event("error", f"Settings problem: {p}")
     current = {"version": version_string(), "revision": revision()}
     prev = bot.journal.get("running_version")
     if prev and prev.get("revision") != current["revision"]:
@@ -1128,8 +1175,8 @@ def start_summary(bot: Orchestrator, s: Settings) -> dict:
         ai = (" first, then ".join(ais) + ", then the built-in rules") if ais else "built-in rules"
         pace = f"every {s.cycle_minutes} min" + (
             f" (the AI may adjust it between {s.min_check_minutes} and {s.max_check_minutes})" if ais else "")
-    if ai_desk_on(bot):   # the AI desk (practice money) asks Claude once a day, whatever the main strategy is
-        ai += "; the AI desk (practice money) asks Claude once a day"
+    if ai_desk_on(bot):   # the AI desk (practice money) asks Claude once a day (or an hour), whatever the main strategy is
+        ai += f"; the AI desk (practice money) asks Claude {ai_rhythm(bot)}"
     coins = ", ".join(s.symbols) + (f" + scout picks (up to {s.max_coins} coins)" if bot.scout else "")
     return {"mode": mode, "strategy": strategy, "ai": ai, "pace": pace, "coins": coins}
 
@@ -1545,6 +1592,16 @@ def cmd_run(s: Settings, args) -> None:
             **ai_handlers(bot, tg),   # /aitrader: the AI desk (practice money); same owner-only handling as the rest
         })
 
+    def run_ai_only() -> None:
+        """The AI desk's own wake between two main checks (hourly experiment): its step under the trade lock, then its waiting
+        messages. Nothing of the main desk runs."""
+        with trade_lock:
+            bot.ai_step()
+        try:
+            maybe_ai_messages(bot, tg)
+        except Exception as e:  # noqa: BLE001 - reporting must never stop trading
+            log.error("The AI desk's messages failed: %s", ai_failure_text(bot, e))
+
     limit = 1 if args.once else args.cycles
     n = 0
     seen_errors: dict = {}
@@ -1624,7 +1681,7 @@ def cmd_run(s: Settings, args) -> None:
             if not args.quiet:
                 print(f"Next check in {bot.pace['minutes']} min: {bot.pace['reason']} ({bot.pace['source']})")
                 sys.stdout.flush()
-            if not args.fast and stop.wait(bot.pace["minutes"] * 60):
+            if not args.fast and wait_for_next_check(stop, bot.pace["minutes"] * 60, bot, run_ai_only):
                 break
     except KeyboardInterrupt:
         print("\nStopped by user.")

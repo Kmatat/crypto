@@ -47,11 +47,15 @@ def flat(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
-def test_the_version_is_1_10_0_and_the_changelog_leads_with_it():
-    assert trader.__version__ == "1.10.0"
+def test_the_version_is_1_11_0_the_changelog_leads_with_it_and_keeps_the_1_10_0_entry():
+    """1.11.0 changed this test (it asserted 1.10.0): the number and the leading heading moved on, and the 1.10.0 entry must
+    still be there with its date and its first line, so the earlier release's text was not rewritten."""
+    assert trader.__version__ == "1.11.0"
     first = re.search(r"^## (\d+\.\d+\.\d+) - ", CHANGELOG, re.M)
     assert first and first.group(1) == trader.__version__
+    assert re.search(r"^## 1\.11\.0 - 2026-12-18$", CHANGELOG, re.M)
     assert re.search(r"^## 1\.10\.0 - 2026-12-17$", CHANGELOG, re.M)
+    assert CHANGELOG.index("## 1.11.0 - ") < CHANGELOG.index("## 1.10.0 - ")
 
 
 def test_the_first_line_of_the_entry_says_nothing_changes_by_default():

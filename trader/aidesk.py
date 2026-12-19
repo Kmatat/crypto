@@ -1,4 +1,4 @@
-"""The AI desk's engine (1.10.0): a second, separate practice account that the AI trades once a day.
+"""The AI desk's engine (1.10.0): a second, separate practice account that the AI trades once a day (1.11.0: or once an hour).
 
 Read trader/aitrader.py first for what the experiment is, what the AI sees and the pre-registered pass mark. This file
 does the work with files and money.
@@ -26,6 +26,13 @@ table that is about $0.03 on a typical day (see aitrader.cost_range for the numb
 AI thinks longer, and never more than about $0.33 for one call (the client's 16,000 output-token ceiling); the real
 spend is in every round message and in /aibudget.
 
+The rhythm (1.11.0). A NEW experiment decides once an hour unless AI_TRADER_CADENCE says daily; the rhythm is written into the
+experiment's start record (`ai_start["cadence"]`) and never changes afterwards. A start record without a rhythm (every
+experiment of 1.10.0) is a daily one and runs exactly as before. The hourly round (`_round_hourly`) is at most one Claude call
+per UTC hour, made from hh:01 to hh:44, on finished one-hour candles, with a 90 second answer limit and no retry, a 24-hour
+wait before a closed coin is bought again, a guard so that the AI desk never takes the day past the owner's Claude budget, and
+a bounded outbox of messages. The main loop wakes only the AI step between two main checks (`next_wake_seconds`).
+
 Failures are loud and never replaced by rules: no key, the daily budget used, a failed call or an unusable answer mean
 no new buys that day, open positions keep their stops, and the owner gets ONE message that day saying why.
 """
@@ -35,7 +42,10 @@ import dataclasses
 import datetime as dt
 import fcntl
 import logging
+import math
+import re
 import sqlite3
+import time
 from pathlib import Path
 
 from . import aidesk_report as rep
@@ -44,6 +54,7 @@ from . import trend
 from .agents import technical
 from .agents.execution import PAPER_FEE, ExecutionAgent, PaperBroker
 from .agents.risk import RiskManagerAgent
+from . import journal as journal_mod
 from .journal import Journal
 from .notify import clean
 from .orchestrator import Orchestrator
@@ -206,6 +217,7 @@ class AIDesk:
         self._pending: dict[str, float] = {}     # a refused price: if the next check reads it again it is real
         self._rows: dict[str, list] = {}         # finished daily rows read in this step (one read per coin)
         self._soft: list[str] = []               # problems met in this step that did not stop it (a failed exit check)
+        self._mono = time.monotonic              # the clock of the hourly downloads' deadline (a test swaps it)
 
     # ---- the clock, the setting, the file ----
     def now(self) -> dt.datetime:
@@ -228,6 +240,22 @@ class AIDesk:
         """AI_TRADER as the desk uses it: 'paper' or 'off' (anything else, which config reports, is off)."""
         raw = str(getattr(self.main.base, "ai_trader", "off") or "off").strip().lower()
         return "paper" if raw == "paper" else "off"
+
+    def cadence_setting(self) -> str:
+        """AI_TRADER_CADENCE as the desk reads it: 'hourly' (the default) or 'daily'; anything else is hourly. It is used only
+        when a NEW experiment starts: from then on the experiment keeps the rhythm written in its start record."""
+        raw = str(getattr(self.main.base, "ai_trader_cadence", "hourly") or "hourly").strip().lower()
+        return raw if raw in ai.AI_CADENCES else "hourly"
+
+    def cadence(self, j: Journal | None) -> str:
+        """The rhythm of the experiment in this journal: the one frozen in its start record. A start record WITHOUT a cadence
+        (an experiment started under 1.10.0), or with anything but 'hourly' or 'daily' in it, is a DAILY experiment and runs
+        the 1.10.0 code path. With no start record yet, the setting decides. Every dispatch between the two paths goes through
+        this one method."""
+        start = j.get("ai_start") if j is not None else None
+        if isinstance(start, dict):
+            return "hourly" if start.get("cadence") == "hourly" else "daily"
+        return self.cadence_setting()
 
     def balance(self) -> float:
         raw = getattr(self.main.base, "ai_trader_balance_usd", ai.AI_BALANCE_DEFAULT)
@@ -403,7 +431,7 @@ class AIDesk:
             j.set("ai_msg_ids", (ids + [mid])[-500:])
             return False
         box = waiting + [{"id": mid, "text": text, "silent": silent, "ts": self.stamp()}]
-        j.set("ai_outbox", box[-ai.AI_OUTBOX_MAX:])
+        j.set("ai_outbox", box[-ai.AI_OUTBOX_MAX:] if self.cadence(j) != "hourly" else self._trim_hourly(box))
         j.set("ai_msg_ids", (ids + [mid])[-500:])
         return True
 
@@ -552,6 +580,8 @@ class AIDesk:
             # whatever the switch says, so the day is counted once and its message is sent (it is not cancelled or expired)
             self._finish(self.book(j), j, rnd)
             rnd = j.get("ai_round")
+        if j.get("ai_start") is not None and self.cadence(j) == "hourly":
+            self._heal_hourly(j, rnd)
         if state != "on" and rnd and rnd.get("stage") in ("new", "answered"):
             # an 'off' or a halt ends any round in progress for good; a later 'on' or 'resume' never revives it
             self._settle(j, rnd, "cancelled", "the AI desk was switched off" if state == "off" else "the AI desk was stopped")
@@ -601,20 +631,36 @@ class AIDesk:
         siblings = [p for p in Path(self.path()).parent.glob("ai_desk*.db") if p.name != ai.AI_DB_NAME] \
             if self.path() != ":memory:" else []
         balance = float(j.get("starting_balance"))
+        cadence = self.cadence_setting()
         start = {"ts": self.stamp(), "balance": balance, "limits": limits, "looks": 1 + len(siblings),
                  "avg_days": trend.params(base)[0],
                  "constants": {"stop_fraction": ai.AI_STOP_FRACTION, "min_weeks": ai.AI_VERDICT_MIN_WEEKS,
                                "min_trades": ai.AI_VERDICT_MIN_TRADES, "inactive_weeks": ai.AI_INACTIVE_WEEKS,
                                "profit_factor": ai.AI_PASS_PROFIT_FACTOR, "max_drawdown_pct": ai.AI_PASS_MAX_DRAWDOWN_PCT,
                                "daily_loss": ai.AI_DAILY_LOSS_PCT, "brake": ai.AI_BRAKE_DRAWDOWN_PCT}}
+        start["cadence"] = cadence
+        if cadence == "hourly":   # the hourly constants of this experiment, frozen with it
+            start["constants"].update(
+                cadence="hourly", rebuy_cooldown_hours=ai.AI_REBUY_COOLDOWN_HOURS, decided_day_min_rounds=ai.AI_DECIDED_DAY_MIN_ROUNDS,
+                rounds_per_day=ai.AI_ROUNDS_PER_DAY, call_timeout_s=ai.AI_CALL_TIMEOUT_S, hourly_max_tokens=ai.AI_HOURLY_MAX_TOKENS,
+                hourly_max_coins=ai.AI_HOURLY_MAX_COINS, budget_share=ai.AI_BUDGET_SHARE,
+                trade_messages_per_day=ai.AI_TRADE_MESSAGES_PER_DAY, outbox_max=ai.AI_OUTBOX_MAX,
+                outbox_hard_max=ai.AI_OUTBOX_HARD_MAX, hourly_min_rows=ai.AI_HOURLY_MIN_ROWS,
+                hourly_rows_asked=ai.AI_HOURLY_ROWS_ASKED)
         # The ORDER matters. The floor comes first: the stop rule must never exist without it. The start record comes LAST:
         # every step above is repeatable (the floor is the same number, a message id is queued once), so a crash anywhere
         # in here only makes the next step start again, and never leaves a half-started book that has no floor and has
         # lost its long first message.
         j.set("ai_floor", round(ai.AI_STOP_FRACTION * balance, 2))
-        self._queue(j, "start", rep.first_message(balance, ai.cost_range(getattr(base, "claude_model", "")), limits,
-                                                  main_label=self._main_label(), looks=start["looks"],
-                                                  no_key=self.main.llm is None))
+        if cadence == "hourly":
+            coins = min(ai.AI_HOURLY_MAX_COINS, max(1, len(self._universe(j))))
+            first = rep.first_message_hourly(balance, ai.cost_range_hourly(getattr(base, "claude_model", ""), coins), limits,
+                                             self._daily_cap(), main_label=self._main_label(), looks=start["looks"],
+                                             no_key=self.main.llm is None, coins=coins)
+        else:
+            first = rep.first_message(balance, ai.cost_range(getattr(base, "claude_model", "")), limits,
+                                      main_label=self._main_label(), looks=start["looks"], no_key=self.main.llm is None)
+        self._queue(j, "start", first)
         j.event("ai desk", f"AI desk started with ${balance:,.2f} of practice money", {"limits": limits})
         j.set("ai_start", start)
 
@@ -752,10 +798,15 @@ class AIDesk:
         return out
 
     def _queue_trades(self, j: Journal, results: list[dict]) -> None:
+        hourly = self.cadence(j) == "hourly"
         for r in results:
             t = r.get("trade") if isinstance(r, dict) else None
             if t:
-                self._queue(j, f"exit:{t['symbol']}:{t['closed_at']}", rep.exit_message(t))
+                mid, text = f"exit:{t['symbol']}:{t['closed_at']}", rep.exit_message(t)
+                if hourly:
+                    self._trade_message(j, mid, text)
+                else:
+                    self._queue(j, mid, text)
 
     # ---- the stop rule, halt and resume ----
     def _liquidate(self, book: AIBook, j: Journal) -> None:
@@ -778,7 +829,8 @@ class AIDesk:
         rnd = j.get("ai_round")
         if rnd and rnd.get("stage") in ("new", "answered"):
             self._settle(j, rnd, "cancelled", "the AI desk was stopped (its account fell to 85% of its start)", message=False)
-        self._queue(j, f"halt:{rec['n']}", rep.halt_message(equity, float(j.get("starting_balance"))))
+        self._queue(j, f"halt:{rec['n']}", rep.halt_message(equity, float(j.get("starting_balance")),
+                                                            lockout_hours=ai.AI_REBUY_COOLDOWN_HOURS if self.cadence(j) == "hourly" else None))
         self._latch(j)
 
     def _apply_resume(self, j: Journal, equity: float) -> None:
@@ -802,6 +854,8 @@ class AIDesk:
     # ---- the daily round ----
     def _settle(self, j: Journal, rnd: dict, stage: str, why: str, message: bool = True) -> None:
         """End a round: record why, count the day, and (one per day) tell the owner."""
+        if self.cadence(j) == "hourly":
+            return self._settle_hourly(j, rnd, stage, why, message=message)
         rnd["stage"], rnd["why"] = stage, why
         j.set("ai_round", rnd)
         days = (j.get("ai_days") or []) + [{"day": rnd["day"], "outcome": stage, "why": why}]
@@ -829,11 +883,15 @@ class AIDesk:
             return why
         if self._state(j, self.setting())[0] != "on":
             return "the AI desk is no longer switched on"
+        if self.cadence(j) == "hourly":
+            return "the hour ended before the round was finished" if ai.hour_key(self.now()) != rnd.get("key") else None
         if self.decision_day() != rnd["day"]:
             return "the UTC day ended before the round was finished"
         return None
 
     def _round(self, book: AIBook, j: Journal, setting: str) -> None:
+        if self.cadence(j) == "hourly":
+            return self._round_hourly(book, j, setting)
         now = self.now()
         day = self.decision_day()
         rnd = j.get("ai_round")
@@ -1109,8 +1167,10 @@ class AIDesk:
                     "reasoning": d["reason"] or "(no reason given)", "rules_action": None}
         reports = {"day": rnd["day"], "numbers": (rnd.get("numbers") or {}).get(sym)}
         pos = j.positions().get(sym)
+        hourly = self.cadence(j) == "hourly"
         if action == "HOLD":
-            j.log_decision(sym, decision, book.risk.review(decision, sym, 0.0, 0.0, {}), reports)
+            if not hourly:   # an hourly round writes no row per coin per hour: the HOLDs live in /aitrader status
+                j.log_decision(sym, decision, book.risk.review(decision, sym, 0.0, 0.0, {}), reports)
             return {"status": "held", "text": "no trade"}
         marks = j.get("ai_marks") or {}
         if action == "SELL":
@@ -1131,6 +1191,18 @@ class AIDesk:
         # BUY
         if pos is not None:
             return {"status": "noop", "text": "already held, so a buy is ignored"}
+        if hourly and (lock := self._lock_info(j, sym))[0] > 0:
+            # the re-buy wait, enforced HERE, in the one place that can buy: after a close the coin cannot be bought back for
+            # AI_REBUY_COOLDOWN_HOURS, whatever the AI answers. A SELL is never blocked by it.
+            left, since, closed_at = lock
+            text = (f"bought back too soon: this coin was closed {since} hour{'s' if since != 1 else ''} ago and may not be "
+                    f"bought again for {left} more hour{'s' if left != 1 else ''}")
+            logged = dict(j.get("ai_lock_logged") or {})
+            if logged.get(sym) != closed_at:   # one decision row per coin per wait, not one per hour
+                logged[sym] = closed_at
+                j.log_decision(sym, decision, {"approved": False, "reason": text}, reports)
+                j.set("ai_lock_logged", logged)
+            return {"status": "locked", "left": left, "since": since, "text": text}
         price = self._live_price(sym, marks)
         if price is None:
             return {"status": "skipped", "text": "no believable live price this check, so no buy"}
@@ -1186,6 +1258,8 @@ class AIDesk:
         the message has an id that is queued once, and the round is marked 'done' LAST. A restart anywhere in here finishes
         the job at the next step (see _step_body): the stage 'finishing' is not one the switch-off, halt and expiry checks
         cancel, so a round that really ran is never also recorded as cancelled or expired."""
+        if self.cadence(j) == "hourly":
+            return self._finish_hourly(book, j, rnd)
         eq = book.equity()
         days = j.get("ai_days") or []
         if not any(d.get("day") == rnd["day"] and d.get("outcome") == "decided" for d in days):
@@ -1214,11 +1288,732 @@ class AIDesk:
             j.set("ai_verdict", record)
             self._queue(j, "verdict", rep.verdict_message(record))
 
+    # ====================================================================================================================
+    # The hourly rhythm (1.11.0). Everything below runs ONLY for an experiment whose start record says 'hourly'
+    # (cadence(j)); an experiment without that word runs the 1.10.0 methods above, untouched. An hourly round belongs to its
+    # UTC hour: it starts at the first check at or after hh:01 on the candles that finished at hh:00, is one Claude call, one
+    # try, and is settled (decided, failed, cancelled, expired or missed) before the hour is over. A 24-letter ledger per UTC
+    # day (ai_days[i]["hours"]) records every hour exactly once, so a restart, a retry or a clock that steps back can never
+    # decide an hour twice, and an hour that nobody decided is 'M' (missed) and is never caught up.
+    # ====================================================================================================================
+    def _wall_now(self) -> dt.datetime:
+        """The time the journals stamp their rows with (trader.journal.now): the lockout, the age of a position and the day's
+        anchor are measured with it, as the rows themselves are. A test moves it together with the desk's own clock."""
+        return _parse(journal_mod.now())
+
+    @staticmethod
+    def _hours_between(a: str, b: str | None = None):
+        try:
+            end = _parse(b) if b else _parse(journal_mod.now())
+            return int(max(0.0, (end - _parse(a)).total_seconds()) // 3600)
+        except (TypeError, ValueError):
+            return None
+
+    def _daily_cap(self) -> float:
+        """The owner's daily Claude budget in dollars (0 = no cap)."""
+        llm = self.main.llm
+        try:
+            if llm is not None:
+                return float(llm.effective_daily_budget() or 0.0)
+        except Exception:  # noqa: BLE001
+            pass
+        return float(getattr(self.main.base, "ai_daily_budget_usd", 0.0) or 0.0)
+
+    # ---- the hour ledger ----
+    @staticmethod
+    def _blank_day(day: str) -> dict:
+        return {"day": day, "outcome": "not decided", "hours": "-" * ai.AI_ROUNDS_PER_DAY, "t": {}, "bought": 0, "sold": 0,
+                "blocked": 0, "equity": None}
+
+    @staticmethod
+    def _settled_letters(entry: dict) -> str:
+        return entry.get("hours") or "-" * ai.AI_ROUNDS_PER_DAY
+
+    def _letter(self, j: Journal, key: str) -> str:
+        day, hh = key[:10], int(key[11:13])
+        for d in reversed(j.get("ai_days") or []):
+            if isinstance(d, dict) and d.get("day") == day:
+                return self._settled_letters(d)[hh]
+        return "-"
+
+    def _mark(self, j: Journal, entries: list) -> int:
+        """Write hour letters: entries are (key, letter, tally or None, equity or None). A letter is set only where the hour is
+        still '-' (a settled hour is never rewritten), and everything goes in ONE write of ai_days, so the letter, the
+        hour's tally and the day's totals can never disagree after a crash. The day's totals are the sums of its per-hour
+        tallies (set, not added: a replay changes nothing). Days more than two days old drop their per-hour tallies and keep
+        only the totals, so the stored value stays small whatever the number of rounds. Returns how many letters were set."""
+        days = [dict(d) for d in (j.get("ai_days") or []) if isinstance(d, dict)]
+        by = {d.get("day"): d for d in days}
+        changed, touched = 0, set()
+        for key, code, tally, equity in entries:
+            day, hh = key[:10], int(key[11:13])
+            e = by.get(day)
+            if e is None:
+                e = by[day] = self._blank_day(day)
+                days.append(e)
+            letters = self._settled_letters(e)
+            if letters[hh] != "-":
+                continue
+            e["hours"] = letters[:hh] + code + letters[hh + 1:]
+            if tally and any(tally):
+                e.setdefault("t", {})[f"{hh:02d}"] = list(tally)
+            if equity is not None:
+                e["equity"] = round(float(equity), 2)
+            touched.add(day)
+            changed += 1
+        if not changed:
+            return 0
+        horizon = (self.today() - dt.timedelta(days=2)).isoformat()
+        for e in days:
+            if e["day"] in touched or "t" in e:
+                t = e.get("t") or {}
+                if t:
+                    e["bought"], e["sold"], e["blocked"] = (sum(v[i] for v in t.values()) for i in range(3))
+                if e["day"] < horizon:
+                    e.pop("t", None)
+                e["outcome"] = "decided" if self._settled_letters(e).count("D") >= ai.AI_DECIDED_DAY_MIN_ROUNDS else "not decided"
+        days.sort(key=lambda d: d["day"])
+        j.set("ai_days", days[-ai.AI_DAYS_MAX:])
+        return changed
+
+    def _record_hour(self, j: Journal, rnd: dict, code: str, tally: tuple, equity=None) -> None:
+        """Record a settled hour: its per-hour entry for /aitrader status (deduplicated by key, the last AI_HOURS_KEEP kept),
+        then its letter and tally in the day record. Safe to repeat."""
+        key = rnd["key"]
+        hours = [h for h in (j.get("ai_hours") or []) if h.get("key") != key]
+        hours.append({"key": key, "day": rnd.get("day"), "outcome": code, "why": clean(str(rnd.get("why") or ""), 120),
+                      "bought": tally[0], "sold": tally[1], "blocked": tally[2], "equity": None if equity is None else round(float(equity), 2),
+                      "kind": rnd.get("kind")})
+        hours.sort(key=lambda h: h["key"])
+        j.set("ai_hours", hours[-ai.AI_HOURS_KEEP:])
+        self._mark(j, [(key, code, tally, equity)])
+
+    def _first_hour(self, j: Journal) -> dt.datetime:
+        """The first hour that may hold a round: the hour after the one the experiment started in."""
+        return ai.hour_floor(_parse(j.get("ai_start")["ts"])) + dt.timedelta(hours=1)
+
+    def _fill_gaps(self, j: Journal, first: dt.datetime, hour0: dt.datetime) -> int:
+        """Every hour from the first possible one up to (not including) the current hour whose letter is still '-' is an hour
+        in which nobody decided (the desk was down, switched off, halted or its check came too late): it becomes 'M', once.
+        Nothing is caught up. Returns how many hours were filled; the once-a-day 'gap' message is queued here."""
+        days = j.get("ai_days") or []
+        last = None
+        for d in reversed(days):
+            letters = self._settled_letters(d)
+            idx = max((i for i, c in enumerate(letters) if c != "-"), default=None)
+            if idx is not None:
+                last = ai.key_hour(f"{d['day']}T{idx:02d}")
+                break
+        cursor = first if last is None else max(first, last + dt.timedelta(hours=1))
+        cursor = max(cursor, hour0 - dt.timedelta(days=ai.AI_DAYS_MAX))
+        entries = []
+        while cursor < hour0:
+            entries.append((ai.hour_key(cursor), "M", None, None))
+            cursor += dt.timedelta(hours=1)
+        n = self._mark(j, entries) if entries else 0
+        if n:
+            self._queue(j, f"{self.today().isoformat()}:fail:gap", rep.gap_message(n, ai.hour_key(self.now())[11:13]))
+        return n
+
+    def _heal_hourly(self, j: Journal, rnd: dict | None) -> None:
+        """A round that was settled but whose hour has no letter yet (the process died between the two writes): finish its
+        bookkeeping (message, per-hour entry, letter). Everything it does is idempotent."""
+        if rnd and rnd.get("key") and rnd.get("stage") in ("failed", "cancelled", "expired", "missed") \
+                and self._letter(j, rnd["key"]) == "-":
+            self._after_settle_hourly(j, rnd)
+
+    # ---- the outbox at an hourly rhythm ----
+    @staticmethod
+    def _tier(mid: str) -> int:
+        """How important a queued message is, from its id: 1 = never dropped while there is room (the first message, a halt, a
+        resume, the verdict, a problem, a stop-out, a round in which the AI bought or sold, the note that the day's trade
+        messages ran out, an error, the notice about lost messages), 3 = the silent morning summary, which is dropped first
+        (every figure in it is also in /aitrader status). A round message exists only when the AI bought or sold, so it is
+        never 'routine': it is the owner's record of a trade."""
+        return 3 if mid.endswith(":summary") else 1
+
+    def _trim_hourly(self, box: list) -> list:
+        """Keep the outbox bounded without losing what matters: over AI_OUTBOX_MAX the oldest quiet summaries go first (each is
+        only a recap of days that /aitrader status and the journal hold); every other message stays up to AI_OUTBOX_HARD_MAX,
+        and beyond that the oldest are dropped. Whatever is dropped is counted in ONE notice that says how many were not
+        delivered (a dropped summary is counted too: the owner is never left to find out by the gap). A daily experiment keeps
+        its plain 'newest 30'."""
+        box = list(box)
+        dropped = 0
+        noticed = any(m["id"].startswith("lost:") for m in box)
+        while len(box) + (1 if dropped and not noticed else 0) > ai.AI_OUTBOX_MAX:   # (the first drop adds the notice)
+            idx = next((i for i, m in enumerate(box) if self._tier(m["id"]) == 3), None)
+            if idx is None:
+                break
+            del box[idx]
+            dropped += 1
+        if len(box) > ai.AI_OUTBOX_HARD_MAX:
+            drop = len(box) - ai.AI_OUTBOX_HARD_MAX + 1
+            lost = box[:drop]
+            box = box[drop:]
+            dropped += sum(self._lost_count(m) for m in lost)
+        return self._with_lost_notice(box, dropped) if dropped else box
+
+    @staticmethod
+    def _lost_count(m: dict) -> int:
+        """How many messages a queued message stands for: a notice about lost messages stands for the number it names, any
+        other message for itself."""
+        found = re.search(r"(\d+) older message", m["text"]) if m["id"].startswith("lost:") else None
+        return int(found.group(1)) if found else 1
+
+    def _with_lost_notice(self, box: list, n: int) -> list:
+        """Add `n` to the notice about lost messages that is already waiting, or put a new one first."""
+        for m in box:
+            if m["id"].startswith("lost:"):
+                m["text"] = rep.lost_message(self._lost_count(m) + n)
+                return box
+        return [{"id": f"lost:{self.stamp()}", "text": rep.lost_message(n), "silent": False, "ts": self.stamp()}] + box
+
+    @staticmethod
+    def _is_trade_id(mid: str, day: str) -> bool:
+        if mid.endswith(":round") and mid.startswith(day + "T"):
+            return True
+        if mid.startswith("exit:"):
+            parts = mid.split(":", 2)
+            return len(parts) == 3 and parts[2].startswith(day)
+        return False
+
+    def _trade_message(self, j: Journal, mid: str, text: str) -> bool:
+        """An INDIVIDUAL trade message (a round in which the AI book bought or sold, or a stop-out): at most
+        AI_TRADE_MESSAGES_PER_DAY a UTC day, so that a busy day cannot flood the owner's phone. Beyond that the trade is not
+        lost: it stays in the journal, in /aitrader status ('Trades today') and in the next daily summary; one LOUD note says so
+        (it names the stop-outs too, which count against the same number). A message held back is remembered by its id, so a
+        replay after a crash decides the same way."""
+        ids = j.get("ai_msg_ids") or []
+        if mid in ids:
+            return False
+        today = self.today().isoformat()
+        used = sum(1 for i in ids if self._is_trade_id(i, today))
+        if used >= ai.AI_TRADE_MESSAGES_PER_DAY:
+            j.set("ai_msg_ids", (ids + [mid])[-500:])
+            self._queue(j, f"{today}:trade-cap", rep.trade_cap_message(ai.AI_TRADE_MESSAGES_PER_DAY))
+            return False
+        return self._queue(j, mid, text)
+
+    # ---- the re-buy wait ----
+    def _cooldown_hours(self, j: Journal) -> float:
+        c = ((j.get("ai_start") or {}).get("constants") or {}).get("rebuy_cooldown_hours")
+        return float(c) if ai._finite(c) and c > 0 else float(ai.AI_REBUY_COOLDOWN_HOURS)
+
+    def _lock_info(self, j: Journal, sym: str) -> tuple[int, int, str | None]:
+        """(hours left, hours since the close, the close's time) for the coin's re-buy wait. The source of truth is the latest
+        close of the coin in the AI journal's own closed_trades, so every way a position ends (the AI's SELL, a stop, a
+        trailing stop, the desk's backup exit, the halt's sale) starts the wait. A close that was found late (a stop
+        that fired while the desk was down) counts from the time of the stop itself, as the journal stamps it."""
+        row = j.db.execute("SELECT MAX(closed_at) FROM closed_trades WHERE symbol=?", (sym,)).fetchone()
+        if not row or not row[0]:
+            return 0, 0, None
+        try:
+            since = (self._wall_now() - _parse(row[0])).total_seconds() / 3600
+        except (TypeError, ValueError):
+            return 0, 0, None
+        cooldown = self._cooldown_hours(j)
+        left = min(int(math.ceil(cooldown)), max(0, int(math.ceil(cooldown - since - 1e-9))))
+        return left, max(0, int(since)), row[0]
+
+    def _lock_hours_left(self, j: Journal, sym: str) -> int:
+        return self._lock_info(j, sym)[0]
+
+    # ---- one hourly round ----
+    def _universe_hourly(self, j: Journal) -> list[str]:
+        held = list(j.positions())
+        coins = [s for s in getattr(self.main.base, "symbols", []) if ai.COIN_RE.fullmatch(str(s))]
+        return list(dict.fromkeys(held + coins))[:ai.AI_HOURLY_MAX_COINS]
+
+    def _round_hourly(self, book: AIBook, j: Journal, setting: str) -> None:
+        self._round_hourly_body(book, j, setting)
+        self._summary_hourly(j)     # after the round: the day's first round has then refreshed the 'holding' closes it prints
+
+    def _round_hourly_body(self, book: AIBook, j: Journal, setting: str) -> None:
+        now = self.now()
+        key = ai.hour_key(now)
+        hour0 = ai.hour_floor(now)
+        first = self._first_hour(j)
+        rnd = j.get("ai_round")
+        self._heal_hourly(j, rnd)
+        if rnd and rnd.get("stage") in ("new", "answered") and str(rnd.get("key") or "") < key:
+            # (only a round of an EARLIER hour ends here: a round of a later hour, left open when the clock stepped back, is
+            # resumed when the clock returns. The hours before it already hold their letters, see _fill_gaps, so nothing
+            # here can start a second round for it.)
+            self._settle_hourly(j, rnd, "expired", "the hour ended before the round was finished", kind="gap")
+            rnd = j.get("ai_round")
+        if hour0 < first:
+            return   # the experiment started in this hour: the first round is the first check of the NEXT hour
+        self._fill_gaps(j, first, hour0)
+        if rnd and rnd.get("key") == key:
+            if rnd.get("stage") in SETTLED:
+                return   # an hour is decided at most once, whatever restarts or retries
+        else:
+            if self._letter(j, key) != "-":
+                return   # this hour was already dealt with (a clock that stepped back must not decide it twice)
+            if (now - hour0).total_seconds() < ai.AI_HOURLY_SETTLE_SECONDS:
+                return   # the exchange's candle of the hour that just closed is final a minute after the full hour
+            if now.minute >= ai.AI_HOURLY_LAST_START_MINUTE:
+                rnd = {"key": key, "day": self.today().isoformat(), "stage": "missed", "first_ts": self.stamp(), "done": {},
+                       "tries": 0, "intent": {}}
+                self._settle_hourly(j, rnd, "missed", f"the first check of this hour came after {ai.AI_HOURLY_LAST_START_MINUTE} "
+                                                      "minutes past, too late to start a call that must finish inside the hour", kind="gap")
+                return
+            rnd = {"key": key, "day": self.today().isoformat(), "stage": "new", "tries": 0, "first_ts": self.stamp(),
+                   "answers": None, "asked_coins": [], "intent": {}, "done": {}, "why": None, "numbers": {}, "kind": None}
+            j.set("ai_round", rnd)
+        if why := self._still_valid(j, rnd):
+            self._settle(j, rnd, "cancelled", why)
+            return
+        if rnd["stage"] == "new" and not self._ask_hourly(book, j, rnd, setting):
+            return
+        rnd = j.get("ai_round")
+        if rnd["stage"] == "answered":
+            self._execute(book, j, rnd)
+
+    def _fail_hourly(self, j: Journal, rnd: dict, why: str, kind: str) -> bool:
+        self._settle_hourly(j, rnd, "failed", why, kind=kind)
+        return False
+
+    def _wait_or_fail(self, j: Journal, rnd: dict, now: dt.datetime, why: str) -> bool:
+        """The numbers are not ready: look again at the next check, until hh:45 (a call must finish inside its hour)."""
+        if now.minute >= ai.AI_HOURLY_LAST_START_MINUTE:
+            return self._fail_hourly(j, rnd, f"the numbers were not ready in time: {why}", "data")
+        if rnd.get("wait") != why:
+            rnd["wait"] = why
+            j.set("ai_round", rnd)
+        return False
+
+    @staticmethod
+    def _contiguous(rows: list[dict], n: int) -> bool:
+        tail = rows[-n:]
+        return len(tail) == n and all(tail[i]["time"] - tail[i - 1]["time"] == ai.HOUR_MS for i in range(1, len(tail)))
+
+    def _gather_hourly(self, universe: list[str], now: dt.datetime) -> dict:
+        """The finished candles of this hourly round: daily rows (the market keeps them an hour) and hourly rows of every coin,
+        plus Bitcoin when it is not one of the coins. A coin is ready when its newest finished daily candle is yesterday's and
+        its newest finished hourly candle opened at the start of the PREVIOUS hour, with at least AI_MIN_DAYS days and
+        AI_HOURLY_MIN_ROWS hours behind it and no gap in the last 200 hours. Returns {"error", "waiting", "daily", "hourly",
+        "left_out"}: 'waiting' coins lack only their newest candle (they may still arrive), 'left_out' ones can not be used
+        this round (the reason is kept). The first failing download stops the gathering (a dead exchange costs one request,
+        not a dozen), and the whole gathering gives up after AI_HOURLY_GATHER_SECONDS (checked between requests)."""
+        out = {"error": None, "waiting": [], "daily": {}, "hourly": {}, "left_out": {}}
+        hour0 = ai.hour_floor(now)
+        expected = int((hour0 - dt.timedelta(hours=1)).timestamp() * 1000)
+        yesterday = _day_ms(self.decision_day())
+        now_ms = self.now_ms()
+        deadline = self._mono() + ai.AI_HOURLY_GATHER_SECONDS
+        for sym in dict.fromkeys(universe + ["BTCUSDT"]):
+            coin = ai.safe_coin(sym) or "a coin"
+            context = sym not in universe     # Bitcoin shown only as context
+            if self._mono() > deadline:
+                out["error"] = f"the downloads took longer than {ai.AI_HOURLY_GATHER_SECONDS} seconds"
+                return out
+            try:
+                d = self._daily(sym)
+                h = [r for r in self.main.market.hourly_rows(sym, ai.AI_HOURLY_ROWS_ASKED) if r["time"] + ai.HOUR_MS <= now_ms]
+            except Exception as e:  # noqa: BLE001
+                self.warn(f"AI desk: prices of {sym} unavailable", e)
+                if context:
+                    continue
+                out["error"] = f"the prices of {coin} could not be read ({type(e).__name__})"
+                return out
+            if not d or d[-1]["time"] < yesterday or not h or h[-1]["time"] < expected:
+                if not context:
+                    out["waiting"].append(sym)
+                    out["left_out"][sym] = "its newest finished candle was not there yet"
+                continue
+            if d[-1]["time"] != yesterday or h[-1]["time"] != expected:
+                out["left_out"][sym] = "its candles were not up to date"
+            elif len(d) < ai.AI_MIN_DAYS:
+                out["left_out"][sym] = "too few finished days of price history"
+            elif len(h) < ai.AI_HOURLY_MIN_ROWS or not self._contiguous(h, ai.AI_HOURLY_MIN_ROWS - 1):
+                out["left_out"][sym] = "too few finished hours of price history, or a gap in them"
+            else:
+                out["daily"][sym], out["hourly"][sym] = d, h
+        return out
+
+    def _budget_refusal(self, llm, ceiling: float) -> str | None:
+        """Why this call may not be made, or None. The most one call can cost (`ceiling`) must still fit in what is left of the
+        owner's daily Claude budget, and the AI desk's own spend may not pass its share of it (AI_BUDGET_SHARE): the rest is
+        kept for the main desk and /review. A budget of 0 means no cap and no guard. So a metered call can never push the
+        day past the owner's budget."""
+        try:
+            spent = float(llm.spent_today)         # reading it rolls the meter's day, so by_caller below is today's
+            cap = float(llm.effective_daily_budget() or 0.0)
+            own = float(((getattr(llm, "by_caller", None) or {}).get(ai.AI_CALLER) or {}).get("usd", 0.0) or 0.0)
+        except Exception:  # noqa: BLE001
+            return None
+        if cap <= 0:
+            return None
+        if spent >= cap:
+            return f"today's Claude budget ({rep.usd(cap)}) is used up"
+        if spent + ceiling > cap:
+            return f"not enough of today's Claude budget ({rep.usd(cap)}) is left for one more call (${spent:,.2f} spent)"
+        if own + ceiling > ai.AI_BUDGET_SHARE * cap:
+            return (f"the AI desk's share of today's Claude budget ({rep.usd(ai.AI_BUDGET_SHARE * cap)} of {rep.usd(cap)}) is used; "
+                    "the rest is kept for the main desk and /review")
+        return None
+
+    @staticmethod
+    def _call_hourly(llm, system: str, user: str):
+        """The ONE hourly call: a 90 second answer limit (and 10 seconds to connect), no retry, an answer of at most 6,000
+        tokens. Part of the call, so a client that does not know these options fails loudly instead of waiting for minutes
+        while the main desk's trade lock is held."""
+        return llm.ask(system, user, ai.AI_SCHEMA, effort="medium", caller=ai.AI_CALLER, timeout=ai.AI_CALL_TIMEOUT_S,
+                       connect_timeout=ai.AI_CALL_CONNECT_TIMEOUT_S, retries=0, max_tokens=ai.AI_HOURLY_MAX_TOKENS)
+
+    def _hold_marks_once(self, j: Journal, daily_through: str, rows: dict) -> None:
+        """The scoreboard's 'just holding' marks and the main desk's starting equity, once per UTC day (and on the first
+        round, which makes them the start of the comparison). Without them the pass mark 'beat the main desk' could never
+        be worked out."""
+        if ((j.get("ai_hold") or {}).get("last") or {}).get("day") != daily_through:
+            self._hold_marks(j, daily_through, rows)
+
+    def _ask_hourly(self, book: AIBook, j: Journal, rnd: dict, setting: str) -> bool:
+        """Stage 'new' of an hourly round: the early checks (a key, the budget), the finished candles, the hold marks, the
+        brief and the ONE call. Returns True when the round now holds a validated answer. Numbers that are not ready are
+        looked at again at the next check until hh:45 without spending the call; a call that was started and lost to a
+        restart is never repeated."""
+        now = self.now()
+        hour0 = ai.hour_floor(now)
+        llm = self.main.llm
+        model = getattr(self.main.base, "claude_model", "")
+        if llm is None:
+            return self._fail_hourly(j, rnd, "no Claude key is set", "nokey")
+        if rnd["tries"] >= ai.AI_MAX_TRIES:
+            return self._fail_hourly(j, rnd, "the call for this hour was interrupted by a restart; there is no second call "
+                                             "this hour", "call")
+        universe = self._universe_hourly(j)
+        if why := self._budget_refusal(llm, ai.call_range(model, len(universe)).ceiling):
+            return self._fail_hourly(j, rnd, why, "budget")
+        g = self._gather_hourly(universe, now)
+        if g["error"]:
+            return self._wait_or_fail(j, rnd, now, g["error"])
+        waited = (now - hour0).total_seconds() / 60
+        if g["waiting"] and waited < ai.AI_HOURLY_READY_WAIT_MINUTES:
+            return False   # wait for every coin's finished candle
+        ask_coins = [s for s in universe if s in g["daily"] and s not in book.stale]
+        if not ask_coins:
+            if g["waiting"]:
+                return self._wait_or_fail(j, rnd, now, "no coin had its finished candle yet")
+            return self._fail_hourly(j, rnd, "no coin had usable finished prices (too little history, a gap, or a price that is "
+                                             "missing or not a number)", "data")
+        self._hold_marks_once(j, self.decision_day(), g["daily"])
+        try:
+            avg_days = trend.params(self.main.base)[0]
+            numbers, bad = {}, []
+            for sym in ask_coins:   # one coin with a bad older candle is left out; the others are still asked about
+                try:
+                    d = ai.coin_numbers(g["daily"][sym], avg_days)
+                    h = ai.hour_numbers(g["hourly"][sym], self._lock_hours_left(j, sym))
+                except Exception as e:  # noqa: BLE001
+                    self.warn(f"AI desk: the price numbers of {sym} could not be worked out", e)
+                    d = h = None
+                if d and h:
+                    numbers[sym] = {**d, "hourly": h}
+                else:
+                    bad.append(sym)
+            ask_coins = [s for s in ask_coins if s in numbers]
+            if not ask_coins:
+                return self._fail_hourly(j, rnd, "no coin had usable finished prices (a price that is missing or not a number)",
+                                         "data")
+            bitcoin = None
+            if "BTCUSDT" in g["daily"] and "BTCUSDT" not in ask_coins:
+                try:
+                    bd, bh = ai.coin_numbers(g["daily"]["BTCUSDT"], avg_days), ai.hour_numbers(g["hourly"]["BTCUSDT"])
+                    bitcoin = {**bd, "hourly": bh} if bd and bh else None
+                except Exception as e:  # noqa: BLE001 - Bitcoin's picture is context, not a reason to skip the hour
+                    self.warn("AI desk: Bitcoin's numbers could not be worked out", e)
+            brief = ai.build_brief_hourly(hour0.strftime("%Y-%m-%dT%H:00Z"), self.decision_day(),
+                                          {s: numbers[s] for s in ask_coins}, bitcoin, self._facts_hourly(book, j, rnd["key"]))
+            system, user = ai.build_prompt_hourly(brief, avg_days)
+            if why := self._budget_refusal(llm, ai.call_ceiling(model, len(system) + len(user))):
+                return self._fail_hourly(j, rnd, why, "budget")
+            before = self._spend_mark(llm)
+            rnd.update(tries=rnd["tries"] + 1, asked_at=self.stamp(), asked_coins=ask_coins,
+                       numbers={s: numbers[s] for s in ask_coins}, left_out=list(g["left_out"]),
+                       left_out_why={k: str(v)[:80] for k, v in g["left_out"].items()}, bad_data=bad, wait=None)
+            j.set("ai_round", rnd)   # saved BEFORE the call: a restart in the middle never makes a second call
+            try:
+                llm.last_failure = None
+            except Exception:  # noqa: BLE001
+                pass
+            err = None
+            try:
+                answer = self._call_hourly(llm, system, user)
+            except Exception as e:  # noqa: BLE001 - the real reason, not a guess
+                answer, err = None, clean(ai.redact(f"{type(e).__name__}: {e}", self._secrets()), 200)
+            charged = self._record_bill(j, llm, before)
+        except Exception as e:  # noqa: BLE001
+            self.warn("AI desk: the round could not be prepared", e)
+            return self._fail_hourly(j, rnd, "an internal error stopped the round: "
+                                     + clean(ai.redact(f"{type(e).__name__}: {e}", self._secrets()), 200), "internal")
+        if why := self._still_valid(j, rnd):   # the answer came back after the owner switched it off, a halt or the hour's end
+            self._settle(j, rnd, "cancelled", why)
+            return False
+        if answer is None:
+            why, kind = self._why_none_hourly(llm, charged, err)
+            return self._fail_hourly(j, rnd, why, kind)
+        v = ai.validate_answer(answer, ask_coins)
+        if not v["ok"]:
+            return self._fail_hourly(j, rnd, f"the AI's answer was not usable: {v['why']}", "answer")
+        rnd.update(answers=v["decisions"], dropped=v["dropped"], stage="answered")
+        j.set("ai_round", rnd)
+        return True
+
+    def _why_none_hourly(self, llm, charged: float, err: str | None) -> tuple[str, str]:
+        """(the plain reason, the failure kind) of a call that gave no answer."""
+        if err:
+            return f"the call failed ({err})", "call"
+        code = getattr(llm, "last_failure", None)
+        try:
+            budget, spent = llm.effective_daily_budget(), llm.spent_today
+        except Exception:  # noqa: BLE001
+            budget, spent = 0.0, 0.0
+        if code == "budget" or (not code and budget and spent >= budget):
+            return f"today's Claude budget is used up (${spent:,.2f} of ${budget:,.2f})", "budget"
+        if code:
+            return rep.failure_reason(code, hourly=True), ("answer" if str(code) in ("bad json", "unreadable") else "call")
+        if charged > 0:
+            return "the AI answered but the answer was cut off, declined or unreadable", "answer"
+        return "Claude could not be reached or returned an error", "call"
+
+    # ---- settling an hour ----
+    @staticmethod
+    def _tally(rnd: dict) -> tuple[int, int, int]:
+        """(bought, sold, blocked) of a round, from what was really done. A coin whose action was carried out before a restart
+        ('executed') counts by the action it had started."""
+        b = s = k = 0
+        for sym, d in (rnd.get("done") or {}).items():
+            st = d.get("status")
+            if st == "executed":
+                st = {"BUY": "bought", "SELL": "sold"}.get(((rnd.get("intent") or {}).get(sym) or {}).get("action"))
+            if st == "bought":
+                b += 1
+            elif st == "sold":
+                s += 1
+            elif st == "locked":
+                k += 1
+        return b, s, k
+
+    def _settle_hourly(self, j: Journal, rnd: dict, stage: str, why: str, kind: str | None = None, message: bool = True) -> None:
+        """End an hourly round that did not finish normally. The STAGE is written first (so the hour can never be started
+        again), then the message and the hour's letter, which a crash in between repeats (see _heal_hourly)."""
+        for sym, intent in list((rnd.get("intent") or {}).items()):
+            # a coin whose order was started but whose outcome was never saved (the process died in between): did it happen?
+            # If so the owner is told about it, whatever ended the round
+            if sym not in (rnd.get("done") or {}) and (found := self._reconcile(j, sym, intent)):
+                rnd.setdefault("done", {})[sym] = {"status": "executed", "text": found}
+        rnd["stage"], rnd["why"] = stage, why
+        rnd["kind"] = kind or ("call" if stage == "failed" else "gap")
+        rnd["no_message"] = not message
+        j.set("ai_round", rnd)
+        self._after_settle_hourly(j, rnd)
+        self._latch(j)
+
+    def _after_settle_hourly(self, j: Journal, rnd: dict) -> None:
+        stage, key = rnd["stage"], rnd["key"]
+        tally = self._tally(rnd)
+        book = self.book(j)
+        if tally[0] + tally[1] > 0:
+            # an order was carried out before the round stopped: the owner is told, whatever the final stage
+            self._trade_message(j, f"{key}:round", self._round_text(j, rnd, book, stopped=rnd.get("why")))
+        elif not rnd.get("no_message"):
+            kind = rnd.get("kind") or "gap"
+            self._queue(j, f"{rnd['day']}:fail:{kind}", rep.fail_message_hourly(key, kind, rnd.get("why") or "", stage,
+                                                                                 lost_hours=24 - int(key[11:13])))
+        self._set_last_round(j, rnd, tally)
+        self._record_hour(j, rnd, {"failed": "F", "cancelled": "C", "expired": "E", "missed": "M"}.get(stage, "F"), tally)
+
+    def _set_last_round(self, j: Journal, rnd: dict, tally: tuple, stage: str | None = None) -> None:
+        coins = {}
+        answers, done = rnd.get("answers") or {}, rnd.get("done") or {}
+        for sym in rnd.get("asked_coins") or []:
+            a = answers.get(sym) or {}
+            coins[ai.safe_coin(sym) or "OTHER"] = {"action": a.get("action"), "confidence": a.get("confidence"),
+                                                   "reason": a.get("reason") or "", "result": (done.get(sym) or {}).get("text"),
+                                                   "status": (done.get(sym) or {}).get("status")}
+        j.set("ai_last_round", {"key": rnd["key"], "stage": stage or rnd.get("stage"), "why": rnd.get("why"), "kind": rnd.get("kind"),
+                                "at": self.stamp(), "bought": tally[0], "sold": tally[1], "blocked": tally[2], "coins": coins})
+
+    def _round_text(self, j: Journal, rnd: dict, book: AIBook, stopped: str | None = None) -> str:
+        facts = self._facts_hourly(book, j, rnd["key"])
+        bill = j.get("ai_bill") or {}
+        return rep.round_message_hourly(
+            rnd["key"], rnd.get("asked_coins") or [], rnd.get("answers") or {}, rnd.get("done") or {}, facts["account"],
+            float((bill.get("by_day") or {}).get(self.today().isoformat(), 0.0)), stopped=stopped,
+            left_out=rnd.get("left_out") or [], dropped=rnd.get("dropped") or 0, bad=rnd.get("bad_data") or [],
+            left_out_why=rnd.get("left_out_why") or None)
+
+    def _finish_hourly(self, book: AIBook, j: Journal, rnd: dict) -> None:
+        """End an hourly round whose coins have all been dealt with (stage 'finishing'). Safe to run twice: the message has an
+        id that is queued once, the hour's entry and letter are written once, and the round is marked 'done' LAST."""
+        eq = book.equity()
+        tally = self._tally(rnd)
+        if tally[0] + tally[1] > 0:
+            self._trade_message(j, f"{rnd['key']}:round", self._round_text(j, rnd, book))
+        self._set_last_round(j, rnd, tally, stage="done")
+        self._record_hour(j, rnd, "D", tally, equity=eq)
+        self._latch(j)
+        rnd["stage"] = "done"
+        j.set("ai_round", rnd)
+
+    # ---- facts and the daily summary ----
+    @staticmethod
+    def _trades_on(j: Journal, day: str) -> list[dict]:
+        """The trades of one UTC day as the book really holds them: a buy is a position (or a closed trade) that was opened
+        that day, a sell is a closed trade that was closed that day, oldest first. They are read from positions and
+        closed trades, not from the order log: a process that died between logging a buy and opening its position leaves an
+        'ok' order row that is no trade, and it must not be counted or shown (nor the buy it was repeated as)."""
+        out = []
+        for r in j.db.execute("SELECT opened_at AS ts, symbol, entry_price AS price FROM positions WHERE opened_at LIKE ? "
+                              "UNION ALL SELECT opened_at, symbol, entry_price FROM closed_trades WHERE opened_at LIKE ?",
+                              (day + "%", day + "%")):
+            out.append({"ts": r["ts"], "symbol": r["symbol"], "side": "BUY", "avg_price": r["price"]})
+        for r in j.db.execute("SELECT closed_at AS ts, symbol, exit_price AS price FROM closed_trades WHERE closed_at LIKE ?",
+                              (day + "%",)):
+            out.append({"ts": r["ts"], "symbol": r["symbol"], "side": "SELL", "avg_price": r["price"]})
+        out.sort(key=lambda t: (t["ts"] or "", t["side"] != "BUY"))
+        return out
+
+    def _facts_hourly(self, book: AIBook, j: Journal, key: str | None = None) -> dict:
+        """The book's own numbers for an hourly brief and for the round message: the daily ones in hours, the change since the
+        previous decided round and since the day's anchor of the loss brake, and the buys and sells done since 00:00 UTC."""
+        eq = book.equity()
+        positions = [{**p, "price": book.last_price.get(sym, p["entry_price"])} for sym, p in j.positions().items()]
+        closed = [dict(r) for r in j.db.execute("SELECT symbol, opened_at, closed_at, pnl_pct, exit_reason FROM closed_trades "
+                                                "ORDER BY id")]
+        curve = [r[0] for r in j.db.execute("SELECT equity FROM equity ORDER BY rowid")]
+        start = float(j.get("starting_balance"))
+        wall_day = self._wall_now().date().isoformat()
+        anchor = j.get("day_start")
+        day_start = float(anchor["equity"]) if isinstance(anchor, dict) and anchor.get("date") == wall_day and ai._finite(anchor.get("equity")) \
+            and anchor["equity"] > 0 else None
+        previous = next((h["equity"] for h in reversed(j.get("ai_hours") or [])
+                         if h.get("outcome") == "D" and h.get("key") != key and ai._finite(h.get("equity")) and h["equity"] > 0), None)
+        trades = self._trades_on(j, wall_day)
+        counts = {"BUY": sum(1 for t in trades if t["side"] == "BUY"), "SELL": sum(1 for t in trades if t["side"] == "SELL")}
+        return ai.book_facts_hourly(start=start, equity=eq, cash=j.cash, peak=max([start, eq] + curve), day_start=day_start,
+                                    hour_start=previous, positions=positions, closed=closed, buys_today=counts.get("BUY", 0),
+                                    sells_today=counts.get("SELL", 0), hours_held=self._hours_between)
+
+    def _refresh_hold_marks(self, j: Journal) -> bool:
+        """Bring the scoreboard's 'just holding' closes up to the latest finished day, from the cached daily candles, and say
+        whether they are now that day's. It never starts the comparison (that is the first asked round's moment, see
+        _hold_marks_once): with no start yet there is nothing to refresh."""
+        day = self.decision_day()
+        hold = j.get("ai_hold") or {}
+        if (hold.get("last") or {}).get("day") == day:
+            return True
+        if not hold.get("start"):
+            return False
+        try:
+            self._hold_marks(j, day, {})
+        except Exception as e:  # noqa: BLE001 - a summary without fresh holds is still a summary
+            self.warn("AI desk: the holding figures could not be refreshed", e)
+        return ((j.get("ai_hold") or {}).get("last") or {}).get("day") == day
+
+    def _summary_hourly(self, j: Journal) -> None:
+        """The silent daily summary of YESTERDAY, queued once at the first step of each UTC day on which the AI desk is on
+        (even if that day's first round then fails) and after that step's round, so that the 'holding' closes it prints are
+        the day's, as /aitrader status prints them (a summary was once queued before the round refreshed them and showed
+        yesterday's Bitcoin figure). It waits a minute after the full hour (the candles are final then), and, while the
+        closing prices are not in, for the day's first round to settle or for minute 45, whichever comes first; a figure it
+        cannot stand behind is printed as n/a. Skipped when yesterday has no recorded hour."""
+        today = self.today()
+        mid = f"{today.isoformat()}:summary"
+        if mid in (j.get("ai_msg_ids") or []):
+            return
+        now = self.now()
+        if (now - ai.hour_floor(now)).total_seconds() < ai.AI_HOURLY_SETTLE_SECONDS:
+            return
+        yday = (today - dt.timedelta(days=1)).isoformat()
+        days = j.get("ai_days") or []
+        entry = next((d for d in days if d.get("day") == yday), None)
+        if not entry or set(self._settled_letters(entry)) <= {"-"}:
+            return
+        fresh = self._refresh_hold_marks(j)
+        if not fresh and self._letter(j, ai.hour_key(now)) == "-" and now.minute < ai.AI_HOURLY_LAST_START_MINUTE:
+            return   # the closing prices are not in yet: look again at the next check
+        before = next((d.get("equity") for d in reversed(days) if d.get("day") < yday and ai._finite(d.get("equity"))), None)
+        start = float(j.get("starting_balance") or self.balance())
+        bill = float(((j.get("ai_bill") or {}).get("by_day") or {}).get(yday, 0.0))
+        trades = self._trades_on(j, yday)
+        ids = j.get("ai_msg_ids") or []
+        capped = sum(1 for i in ids if self._is_trade_id(i, yday)) >= ai.AI_TRADE_MESSAGES_PER_DAY
+        try:
+            stats = self._stats(j, self.main.journal)
+            holds = stats["holds"]
+            board = {"ai": stats["verdict_inputs"]["return_after_bill_pct"], "bitcoin": holds.get("bitcoin") if fresh else None,
+                     "main": stats["main_return_pct"], "main_label": self._main_label()}
+        except Exception as e:  # noqa: BLE001 - a summary without the scoreboard line is still a summary
+            self.warn("AI desk: the summary's scoreboard line could not be worked out", e)
+            board = None
+        self._queue(j, mid, rep.summary_message(yday, self._settled_letters(entry), entry, before, start, bill, self._daily_cap(),
+                                                trades if capped else [], len(trades), board), silent=True)
+
+    # ---- the numbers at an hourly rhythm ----
+    def _hourly_inputs(self, j: Journal, out: dict) -> None:
+        """What the verdict reads, for an hourly experiment: elapsed days are the COMPLETE UTC days after the start day (today
+        and the start day are not counted), a decided day is a complete day after the start day with at least
+        AI_DECIDED_DAY_MIN_ROUNDS decided rounds, and the round counts are shown beside them."""
+        inputs = out["verdict_inputs"]
+        start_rec = j.get("ai_start") or {}
+        today = self.today()
+        elapsed = decided = rounds_decided = rounds_due = 0
+        if start_rec.get("ts"):
+            start_date = _parse(start_rec["ts"]).date()
+            elapsed = max(0, (today - start_date).days - 1)
+            for d in j.get("ai_days") or []:
+                letters = self._settled_letters(d)
+                n = letters.count("D")
+                rounds_decided += n
+                rounds_due += sum(1 for c in letters if c != "-")
+                try:
+                    day = dt.date.fromisoformat(d["day"])
+                except (KeyError, ValueError):
+                    continue
+                if start_date < day < today and n >= ai.AI_DECIDED_DAY_MIN_ROUNDS:
+                    decided += 1
+        inputs.update(elapsed_days=elapsed, decided_days=decided, cadence="hourly", decided_rounds=rounds_decided,
+                      rounds_due=rounds_due)
+
+    def next_wake_seconds(self) -> float | None:
+        """How long until the AI desk next wants a step (the main loop wakes it with this between two main checks, so that a
+        slow main pace cannot make hours missed), or None when it does not: the setting is off, there is no book, the book is
+        off or halted, or it runs the daily rhythm. Read-only; creates nothing."""
+        if self.setting() != "paper" and not self.exists():
+            return None
+        try:
+            j, close = self.reader()
+        except sqlite3.Error:
+            return None
+        try:
+            if j is None or j.get("ai_start") is None or self.cadence(j) != "hourly":
+                return None
+            if self._state(j, self.setting())[0] != "on":
+                return None
+            now = self.now()
+            key = ai.hour_key(now)
+            rnd = j.get("ai_round")
+            open_ = self._letter(j, key) == "-" and not (rnd and rnd.get("key") == key and rnd.get("stage") in SETTLED) \
+                and ai.hour_floor(now) >= self._first_hour(j)
+            return ai.next_step_seconds(now, open_)
+        finally:
+            close()
+
     # ---- the numbers for the scoreboard, the verdict, /aitrader status ----
     def _marks(self, j: Journal) -> dict[str, float]:
         return {s: float(m["price"]) for s, m in (j.get("ai_marks") or {}).items() if ai._finite(m.get("price"))}
 
     def _stats(self, j: Journal, main_journal) -> dict:
+        out = self._stats_body(j, main_journal)
+        if self.cadence(j) == "hourly":
+            self._hourly_inputs(j, out)
+        return out
+
+    def _stats_body(self, j: Journal, main_journal) -> dict:
         """Everything the verdict and the scoreboard need, from the AI journal, its stored prices and read-only SELECTs on the
         main journal. Equity is cash plus positions at the last believable prices; a position without one makes the
         equity unknown (the last logged equity is used and labelled), never an entry-price figure."""
@@ -1280,6 +2075,90 @@ class AIDesk:
         except Exception as e:  # noqa: BLE001
             return None, f"the main desk's return could not be read ({type(e).__name__})"
 
+    def _hourly_snapshot(self, j: Journal) -> dict:
+        """What /aitrader status, /health and the summary print for an hourly experiment, beside the daily keys."""
+        now = self.now()
+        hour0 = ai.hour_floor(now)
+        today = self.today().isoformat()
+        entry = next((d for d in reversed(j.get("ai_days") or []) if d.get("day") == today), None)
+        letters = self._settled_letters(entry) if entry else "-" * ai.AI_ROUNDS_PER_DAY
+        first = self._first_hour(j)
+        due = 0
+        for h in range(ai.AI_ROUNDS_PER_DAY):
+            start = ai.key_hour(f"{today}T{h:02d}")
+            if start < first or start > hour0:
+                continue
+            if start < hour0 or letters[h] != "-" or (now - hour0).total_seconds() >= ai.AI_HOURLY_SETTLE_SECONDS:
+                due += 1
+        hours = j.get("ai_hours") or []
+        locks = {}
+        for sym in self._universe_hourly(j):
+            left = self._lock_hours_left(j, sym)
+            if left:
+                locks[ai.safe_coin(sym) or "OTHER"] = left
+        recent_failure = next((h for h in reversed(hours) if h.get("outcome") in ("F", "C", "E", "M")), None)
+        if recent_failure:
+            try:
+                age = (hour0 - ai.key_hour(recent_failure["key"])).total_seconds() / 3600
+            except (KeyError, ValueError):
+                age = 99
+            recent_failure = recent_failure if age < 2 else None
+        bill = j.get("ai_bill") or {}
+        trades = self._trades_on(j, self._wall_now().date().isoformat())
+        ids = j.get("ai_msg_ids") or []
+        try:
+            claude_today = float(self.main.llm.spent_today) if self.main.llm is not None else None
+        except Exception:  # noqa: BLE001
+            claude_today = None
+        return {"letters": letters, "decided": letters.count("D"), "claude_today": claude_today, "failed": letters.count("F"),
+                "missed": letters.count("M") + letters.count("E") + letters.count("C"), "due": due,
+                "last": j.get("ai_last_round"), "recent": hours[-6:], "locks": locks, "recent_failure": recent_failure,
+                "cost_today": float((bill.get("by_day") or {}).get(today, 0.0)), "cap": self._daily_cap(),
+                "now_key": ai.hour_key(now), "first_hour": ai.hour_key(first),
+                "trades_today": [{"time": str(t["ts"])[11:16], "side": t["side"], "coin": ai.safe_coin(t["symbol"]) or "a coin",
+                                  "price": t["avg_price"]} for t in trades[-ai.AI_TRADES_SHOWN:]],
+                "trades_today_n": len(trades),
+                "messages_capped": sum(1 for i in ids if self._is_trade_id(i, today)) >= ai.AI_TRADE_MESSAGES_PER_DAY}
+
+    def _hourly_cost_context(self, j: Journal | None, model: str) -> dict:
+        """The cost figures of an HOURLY experiment for the texts: the day's range for the coins it asks about, the number of
+        coins and the owner's daily Claude budget."""
+        coins = min(ai.AI_HOURLY_MAX_COINS, max(1, len(self._universe_hourly(j)) if j is not None
+                                                else len([s for s in getattr(self.main.base, "symbols", []) if s])))
+        return {"cost_hourly": ai.cost_range_hourly(model, coins), "coins": coins, "cap": self._daily_cap()}
+
+    def rhythm(self) -> str:
+        """'hourly' or 'daily': how often the AI decides, as the owner's texts should say it. The rhythm frozen in the running
+        experiment's start record, else (no file yet, or an empty one) the setting. Read-only, creates nothing, never raises
+        (a text must not fail because of the AI desk: an unreadable file reads as the setting)."""
+        try:
+            j, close = self.reader()
+        except Exception:  # noqa: BLE001
+            return self.cadence_setting()
+        try:
+            return self.cadence(j)
+        except Exception:  # noqa: BLE001
+            return self.cadence_setting()
+        finally:
+            close()
+
+    def switch_context(self) -> dict:
+        """What the answer to /aitrader on|off needs beyond the switch itself: the daily cost range, and for an HOURLY
+        experiment its range, coins and the owner's budget. Uses the rhythm of the running experiment (a daily experiment
+        started under 1.10.0 gets the 1.10.0 words); with no experiment yet, the setting. Creates nothing."""
+        model = getattr(self.main.base, "claude_model", "")
+        try:
+            j, close = self.reader()
+        except sqlite3.Error:   # a file that is busy for a moment: the switch itself was written, the words use the setting
+            j, close = None, (lambda: None)
+        try:
+            out = {"cadence": self.cadence(j), "cost": ai.cost_range(model)}
+            if out["cadence"] == "hourly":
+                out.update(self._hourly_cost_context(j, model))
+            return out
+        finally:
+            close()
+
     def snapshot(self, journal: Journal | None = None, main_journal=None) -> dict:
         """Everything /aitrader status, /health, the daily report and the scoreboard print, in one dict. Read-only: it
         creates no file and opens nothing for writing. With no AI book it says so ('never switched on')."""
@@ -1290,6 +2169,9 @@ class AIDesk:
         snap = {"setting": setting, "exists": j is not None, "blocked": self.blocked, "last_error": self.last_error,
                 "model": model, "cost": ai.cost_range(model)}
         try:
+            snap.update(cadence=self.cadence(j), cadence_setting=self.cadence_setting())
+            if snap["cadence"] == "hourly":
+                snap.update(self._hourly_cost_context(j, model))
             if j is None or j.get("starting_balance") is None:
                 snap.update(state="on" if setting == "paper" else "never", source="setting", started=None, positions=[],
                             outbox=len(self._volatile))
@@ -1334,6 +2216,8 @@ class AIDesk:
                 outbox=len(j.get("ai_outbox") or []) + len(self._volatile),
                 last_error=self.last_error or j.get("ai_last_error"), main_label=self._main_label(),
                 resume_pending=bool(j.get("ai_resume_request")))
+            if snap["cadence"] == "hourly":
+                snap["hourly"] = self._hourly_snapshot(j)
             return snap
         finally:
             close()

@@ -146,6 +146,6 @@ def test_the_phone_setup_list_is_unchanged_and_refuses_the_new_names():
     assert remote_setup.ALLOWED == ("STRATEGY", "SYMBOLS", "MAX_OPEN_POSITIONS", "AUTO_COINS", "TREND_VOL_TARGET",
                                     "STARTING_BALANCE_USDT", "TRADING_MODE", "CYCLE_MINUTES", "DAILY_REPORT_HOUR_UTC",
                                     "PULSE_HOURS")
-    for key in ("AI_TRADER", "AI_TRADER_BALANCE_USD"):
+    for key in ("AI_TRADER", "AI_TRADER_BALANCE_USD", "AI_TRADER_CADENCE"):   # 1.11.0 adds the rhythm: still not the phone's
         assert key not in remote_setup.ALLOWED
         assert "cannot be changed from the phone" in remote_setup.check_value(key, "paper", {})

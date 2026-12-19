@@ -6,6 +6,154 @@ The number lives in `trader/__init__.py`; `/version` on Telegram and `desk versi
 the exact code revision, and every update message names the version it installed. The release calendar in
 `trader/macro_calendar.json` is refreshed from the official pages whenever its last date is within 90 days.
 
+## 1.11.0 - 2026-12-18
+
+Nothing changes for the main desk, and nothing changes while the AI desk is off (`AI_TRADER=off`, the default): with that
+setting the main desk writes the same journal rows, places the same orders and sends the same cycle messages as 1.10.0.
+What changes is the rhythm of a **new** AI desk experiment: at the owner's request it now decides **once an hour**
+(`AI_TRADER_CADENCE=hourly`, the new default) instead of once a day, and `daily` keeps the old rhythm. An AI desk
+experiment that is **already running stays daily** until a new one is started: the rhythm is written into the experiment's
+start record when it starts, because a running test must not change behind the owner's back, so the request is **not**
+applied to a running daily experiment. To get hourly, stop the desk (`desk stop`), rename `ai_desk.db` to
+`ai_desk-old.db` in the same folder and start the desk again (`desk reset` also sets it aside); that voids the pass mark
+of the earlier attempt, and the first message says so. A test replays scripted daily runs (including a start record
+without a rhythm, as 1.10.0 wrote it) against a recording made from an untouched 1.10.0 and demands the same journal,
+orders and messages, and the recording of the main desk with the AI desk off passes unchanged.
+
+**Deciding every hour is not, by itself, a way to make more money.** Every buy and every sell costs about 0.3% of the
+position, a coin often moves less than that in an hour, and the hourly rhythm costs far more than the daily one (the table
+below). It is an experiment with a fair, bounded design and the same pass mark, not a promise of profit.
+
+- **The hourly round.** One round per UTC hour, a minute after the full hour (hh:01), on finished one-hour and daily
+  candles only, and never in the hour in which the experiment started. A coin whose candle is not there yet is waited for
+  up to 10 minutes; no Claude call is started at or after 45 minutes past the hour. One Claude call an hour, no retry,
+  saved before it is made, so a restart never makes a second call and never buys twice. An hour that cannot be decided
+  (no key, budget, a failed or timed-out call, an unusable answer, missing prices) has no new buys, keeps every stop, and
+  never falls back to rules or to the free AI. An hour in which the desk was not running is **missed** and never caught up.
+  A round the hour ended on is **expired**. Between two main checks the desk wakes only the AI step, so a slow main pace
+  cannot make hours missed.
+- **What the AI sees** (only numbers the desk computed, no news, no outside text, none of its own earlier words, no profit
+  target, and nothing about its settings or budget): the daily numbers of 1.10.0 plus, per coin, an hourly block (the close,
+  the change over 1, 4, 12, 24 and 72 hours, the distance from the 24-, 50- and 200-hour averages, the average hourly
+  range, the distance from the 24-hour and 7-day high and low, and the hours left of the re-buy wait), and for its account
+  the change since the previous round and since 00:00 UTC, buys and sells today, and the hours each position has been
+  held. At most 12 coins, held ones first.
+- **Cost.** 24 calls a day at the desk's price table (an estimate; the typical answer length is an assumption until real
+  days are seen; the real spend is in `/aitrader status` and `/aibudget`). A call is about 2,300 tokens in for 3 coins and
+  about 4,200 for 12 (1,700 plus 210 per coin); the tables count about 3 characters a token and the check before every call
+  a cautious 2.5, a guess that has not been measured on a real bill yet: compare the first real day with the table. The default model is the dearest tier. The daily
+  rhythm stays at about $0.01-$0.07 (typically about $0.03, at most about $0.33) a day:
+
+  | Claude price tier | Coins | Quiet day | Typical day | Busy day | Dearest possible day | Typical month |
+  |---|---|---|---|---|---|---|
+  | Dearest (the default) | 3 | $0.33 | $0.40 | $1.79 | $3.13 | $11.89 |
+  | Dearest (the default) | 12 | $0.68 | $0.88 | $2.28 | $3.31 | $26.41 |
+  | Middle | 3 | $0.16 | $0.20 | $0.90 | $1.57 | $5.95 |
+  | Middle | 12 | $0.34 | $0.44 | $1.14 | $1.66 | $13.20 |
+  | Cheapest | 3 | $0.01 | $0.01 | $0.04 | $0.08 | $0.30 |
+  | Cheapest | 12 | $0.02 | $0.02 | $0.06 | $0.08 | $0.66 |
+
+  A typical 12-week (84 days) hourly bill at the dearest tier is about $33.30 for 3 coins (0.67% of a $5,000
+  account) and $73.95 for 12 coins (1.48%); the pass mark subtracts it. **The AI desk can never spend past your
+  daily Claude budget** (by the desk's own meter; see the timed-out call below): it may use at most **75%** of `AI_DAILY_BUDGET_USD`, and before every call it checks that the
+  most that call could cost still fits. With a budget of $2.00 the AI desk may use $1.50, which a busy day with 3 coins
+  ($1.79) would pass: it then stops for the rest of that UTC day and says so once; `/review` waits only if the whole
+  budget was used. The 25% that is left guards the main desk only against the AI desk's own share, not against a main desk
+  that spends late. The morning summary shows yesterday's Claude cost; today's so far is in `/aitrader status` and every round message. The first Telegram message prints these numbers and the ways to pay less: `AI_TRADER_CADENCE=daily` for
+  a new experiment, a cheaper `CLAUDE_MODEL`, or fewer `SYMBOLS`. A budget too small for the hourly rhythm is also a
+  plain note (an information sign, not a settings problem) in the start message and `/health` (for a new or an hourly
+  experiment, never while a daily one is running).
+- **A 24-hour wait before a closed coin is bought again** (`AI_REBUY_COOLDOWN_HOURS`), in code and shown to the AI as the
+  hours left: after a SELL, a stop, a trailing stop or the stop rule, that coin cannot be bought back for 24 hours.
+  The 24 hours run from the time of the stop itself, so a stop found late has less of the wait left (and after a halt they
+  run from the sale, not from your resume); in practice the wait lasts about 24 to 25 hours, because the desk looks again
+  at the next full hour. The 0.3% a round trip costs is the figure to hold against the `atr_pct_1h` the AI is shown for each
+  coin; no typical value of it is quoted because none was measured over real hourly prices. A round trip costs 0.3% of the position, which at a cap of 10% of the account is 0.03%
+  of the account; without the wait about 36 round trips a day with 3 coins would cost about 1.1% of the account a day. With
+  the wait a coin is bought at most about once every 25 hours, so with 3 coins costs cannot pass about 0.09% of the account
+  a day (about 2.6% a month) in the very worst case, and about 0.35% a day with 12 coins (an upper bound that ignores the
+  limit on open positions). The price of the wait: after a stop-out the AI cannot buy back a coin that rebounds the same
+  afternoon.
+- **Messages.** Quiet unless something happened: one message for a round that buys or sells and one for each stop-out
+  (at most **8** trade messages a UTC day; the rest are listed under "Trades today" in `/aitrader status` and in the next summary,
+  with one note that has a sound and says that a stop-out after it reaches you only there),
+  the first problem of each kind each UTC day, a halt, a budget stop once, and one quiet summary each morning (rounds
+  decided, failed and not run, buys and sells, equity, what the AI desk's own Claude calls cost against your daily budget, the scoreboard). A
+  round in which the AI only held sends nothing. Counting every kind of message that makes a sound (8 trade messages, the note that they ran out, one for each
+  of the 7 kinds of problem, one internal-error message and a halt) the AI desk sends at most 18 in a UTC day, never 24, plus
+  the one-off messages that come once per experiment or from your own command (the first message, a resume, the verdict, a
+  notice that old messages were dropped). The waiting list for
+  Telegram holds at most 60: above 30 the oldest quiet summaries are dropped first, trade, problem and halt messages are
+  kept up to 60, and whatever is dropped (a summary, or beyond 60 the oldest messages) is counted in one notice that says how
+  many were not delivered. A message can arrive twice.
+- **The pass mark is the same** (85% stop rule, 12 weeks and 30 closed trades, profit factor 1.3, worst drop 10%, never
+  halted, at least 80% of the days decided, INACTIVE, NOT ENOUGH DAYS DECIDED). At the hourly rhythm **a UTC day counts as
+  decided when at least 12 of its 24 rounds were decided**; the days counted are the complete UTC days after the start day,
+  so the earliest verdict is possible 85 days after the start date. The 3% daily loss brake and the 10% overall brake
+  refuse new buys only, hourly and daily alike.
+- **A PASS is still evidence, not proof of skill, and luck passes it less often the more trades there are.** The
+  sentence the desk prints next to an hourly PASS (a fixed simulation at 30, 60 and 100 trades): A trader who flips coins passes this test roughly one time in ten to one time in five with about 30 trades, one in twenty to one in ten with about 60, one in fifty to one in twenty with about 100, and rarely beyond, because costs add up with every trade. This simulation ignores the AI bill (typically about 0.7% to 1.5% of the account over 12 weeks on the dearest model tier, and more on busy days, up to the AI desk's share of your daily Claude budget), which the real test subtracts. It is not a test of the AI; a pass does not prove skill.
+- **A slow Claude call.** The hourly call waits at most 90 seconds for an answer (10 seconds to connect, to send and to
+  get a connection), the desk gives up on the whole call after 120 seconds in all, even when a slow connection keeps
+  sending a few bytes at a time (a limit on each read alone would never cut that off), it is never repeated, and an answer is
+  limited to 6,000 tokens; the price downloads of a round give up after
+  30 seconds. The longest a round can hold the main desk's trade lock is under about 3 minutes, once an hour (the daily
+  call keeps the connection library's own limits, up to about 8 minutes once a day). No stop is missed because of it. A
+  timed-out call is booked at the most it could have cost (its input plus the whole 6,000-token answer limit at the output
+  price, about $0.13 to $0.14 a call at the dearest tier), because what was billed for an answer that never arrived cannot
+  be read; a run of timeouts therefore uses up the AI desk's 75% share of a $2.00 budget in about 11 calls instead of
+  hiding the spend.
+- **Price downloads.** Up to two sets of candles per coin an hour from the same public price service as before: about 24
+  downloads an hour at 12 coins. No new host, key or dependency. While an hour's prices are not ready yet the desk looks at
+  that hour again about every 2 minutes (a wake-up of the AI step alone, never closer than 60 seconds to the last one) until the
+  45th minute; that is a look at the same hour, not a second Claude call.
+- **Settings.** One new setting, `AI_TRADER_CADENCE` (`hourly`, the default, or `daily`; anything else means hourly, with a
+  note), in the settings loader's list and in `.env.example`. It is read once, when a new experiment starts, and frozen into
+  its start record; a running experiment ignores later edits and `/aitrader status` says which rhythm it really runs. The
+  phone `/setup` list is unchanged, and `/aitrader on|off|status|resume` stay owner-only.
+- **The numbers fixed in advance** (constants in `trader/aitrader.py`, pinned against this entry and the README by tests):
+  - `AI_ROUNDS_PER_DAY` = 24: rounds in a UTC day (one every hour)
+  - `AI_DECIDED_DAY_MIN_ROUNDS` = 12: decided rounds a UTC day needs to count as a decided day
+  - `AI_REBUY_COOLDOWN_HOURS` = 24: hours a coin cannot be bought again after the AI book closed it
+  - `AI_CALL_TIMEOUT_S` = 90: seconds the hourly call waits for Claude's answer (no retry)
+  - `AI_CALL_CONNECT_TIMEOUT_S` = 10: seconds the hourly call may take to connect, to send and to get a connection
+  - `AI_HOURLY_MAX_TOKENS` = 6,000: most tokens one hourly answer may use
+  - `AI_HOURLY_MAX_COINS` = 12: most coins an hourly round lists (held coins first)
+  - `AI_HOURLY_SETTLE_SECONDS` = 60: seconds after the full hour before a round starts (the candle is final)
+  - `AI_HOURLY_READY_WAIT_MINUTES` = 10: minutes a round waits for every coin's finished candle
+  - `AI_HOURLY_LAST_START_MINUTE` = 45: minute of the hour at and after which no Claude call is started
+  - `AI_HOURLY_GATHER_SECONDS` = 30: seconds one round's price downloads may take
+  - `AI_HOURS_KEEP` = 48: hours kept for `/aitrader status` and the summary
+  - `AI_BUDGET_SHARE` = 0.75: share of your daily Claude budget the AI desk may use (0.75 = 75%)
+  - `AI_TRADE_MESSAGES_PER_DAY` = 8: trade messages a UTC day (the rest are in the summary)
+  - `AI_OUTBOX_MAX` = 30: waiting messages above which the oldest quiet summaries are dropped first
+  - `AI_OUTBOX_HARD_MAX` = 60: messages the waiting list for Telegram may hold
+  - `AI_HOURLY_MIN_ROWS` = 201: finished hourly candles a coin needs in a round (a 200-hour average and its last close)
+  - `AI_HOURLY_ROWS_ASKED` = 260: hourly candles asked per coin
+  - `TYPICAL_TOKENS_HOURLY` = 3,400 / 700: tokens in / out of one typical hourly call, which the desk budgets
+
+Other changes in this release:
+
+- `ClaudeJSON.ask` can take a per-call answer limit, a shorter connection timeout, a retry count and a smaller answer
+  size; only the hourly AI desk call uses them, every other caller (and the daily AI desk call) sends the very same
+  request as 1.10.0 (a test compares them one by one). A timed-out hourly call now reports why (`last_failure` is
+  `timeout`). The registered typical call size for the AI desk is now the hourly one; it is only used for display.
+- `/aitrader on`, `/aitrader status`, `/health`, `/aibudget` and the start message say "once an hour" or "once a day"
+  for the experiment that is really running. For an hourly experiment `/aitrader status` also lists the day's trades under
+  "Trades today", counts the hours that passed while the desk was halted or switched off, and, when your setting and the
+  running experiment's rhythm differ, prints the steps to switch (`desk stop`, rename `ai_desk.db` to `ai_desk-old.db`,
+  start the desk) and says that this voids the pass mark. A daily experiment started under 1.10.0 therefore sees one extra
+  line in the reply to `/aitrader status` while the setting is the new default `hourly`; every message the desk sends by
+  itself, its journal and its waiting list are unchanged.
+- After a first review of this release: the hourly call is cut off at a total of 120 seconds, a timed-out call is booked
+  at its ceiling, the summary prints the same holding figures as the status, a trade message is never dropped before a quiet
+  summary, a clock that steps back no longer expires an hour that is still to come, an hourly PASS carries the hourly
+  caveat, and a budget that is too small for the hourly rhythm is a plain note.
+- The README section "The AI desk: an AI that trades paper money" is rewritten for both rhythms.
+- New tests: the hourly engine (rounds, restarts, missed hours, the window), the data and the prompt, cost figures
+  measured from the real prompt, the re-buy wait, messages, the verdict, the request sent to Claude, wake-ups, commands,
+  settings, the daily replay against 1.10.0, and tests that fail when this entry, the README and the code disagree.
+
 ## 1.10.0 - 2026-12-17
 
 Nothing changes by default: the AI desk ships switched off (`AI_TRADER=off`), and with that setting the main desk writes

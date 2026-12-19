@@ -22,6 +22,7 @@ class MarketDataAgent:
         self._daily: dict[str, tuple[float, list[dict]]] = {}   # coin -> (read at, the raw daily rows)
         self._daily_candles: dict[str, tuple[float, int, list[dict]]] = {}   # coin -> (read at, rows asked, rows)
         self._daily_aside: dict[str, tuple[float, list[dict]]] = {}   # the records' own copy (daily_rows_aside)
+        self._hourly: dict[str, tuple[int, int, list[dict]]] = {}   # coin -> (UTC hour read in, rows asked, finished rows)
         self._rng: dict[str, random.Random] = {}
 
     def candles(self, symbol: str, limit: int = 200) -> list[dict]:
@@ -47,6 +48,24 @@ class MarketDataAgent:
             return cached[1]
         rows = self.client.klines(symbol, "1d", limit)
         self._daily[symbol] = (time.time(), rows)
+        return rows
+
+    def hourly_rows(self, symbol: str, limit: int = 260) -> list[dict]:
+        """The FINISHED hourly candles, oldest first, for the AI desk's hourly rounds. The still-forming candle is dropped by its
+        opening time (a candle counts as finished only when its hour has ended), never just 'the last row', so a late or early
+        answer of the exchange cannot let a forming candle through. Read again at most once per UTC hour: the rows are kept only
+        when they end with the hour that has just closed and at least a minute after it closed (before that the exchange may
+        still be settling that candle), so a row read too early is never served later. Offline: none."""
+        if self.offline or self.client is None:
+            return []
+        now_s = time.time()
+        hour = int(now_s // 3600)
+        cached = self._hourly.get(symbol)
+        if cached and cached[0] == hour and cached[1] >= limit:
+            return cached[2][-limit:]
+        rows = [r for r in self.client.klines(symbol, "1h", limit) if r["time"] + 3_600_000 <= int(now_s * 1000)]
+        if rows and rows[-1]["time"] == (hour - 1) * 3_600_000 and now_s - hour * 3600 >= 60:
+            self._hourly[symbol] = (hour, limit, rows)   # one entry per coin: memory stays flat
         return rows
 
     def daily_cached(self, symbol: str) -> list[dict]:

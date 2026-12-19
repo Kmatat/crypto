@@ -28,11 +28,12 @@ def falling(day: str):
     return {s: rows_to(day, wavy(260, 400.0 * (i + 1), -0.004, 0.02, i)) for i, s in enumerate(COINS)}
 
 
-def build(tmp_path, ai_on, llm=None, key="", **kw):
+def build(tmp_path, ai_on, llm=None, key="", cadence="daily", **kw):
     """(bot, market, settings): a real orchestrator on tmp_path/journal.db, the daily trend rule, online but with stand-ins
     for the market and the broker."""
     s = Settings(offline=False, symbols=list(COINS), strategy="trend", max_open_positions=3, starting_balance=10_000,
-                 db_path=str(tmp_path / "journal.db"), anthropic_key=key, ai_trader="paper" if ai_on else "off", **kw)
+                 db_path=str(tmp_path / "journal.db"), anthropic_key=key, ai_trader="paper" if ai_on else "off",
+                 ai_trader_cadence=cadence, **kw)     # the wired tests are about the daily rhythm unless told
     j = Journal(s.db_path, 10_000)
     bot = Orchestrator(s, j)
     market = FakeMarket(falling("2026-12-16"))

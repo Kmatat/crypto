@@ -39,7 +39,8 @@ def test_the_pass_mark_and_the_stop_rule_are_pinned():
 
 # ---- the prompt: facts about the account, no pressure, no return to reach ----
 PRESSURE = re.compile(r"\b(target|goal|quota|recover\w*|earn\w*|make money|must trade|have to trade|need to trade|win back|"
-                      r"catch up|pressure|profit goal|beat the market|outperform\w*)\b", re.I)
+                      r"catch up|pressure|profit goal|beat the market|outperform\w*|"
+                      r"reward\w*|bonus\w*|prize\w*|score\w*|rank\w*|miss(?:ing)? out|shut(?:ting)? (?:you |it )?down|penalt\w*|punish\w*)\b", re.I)
 OWNER_WORDS = re.compile(r"AI_TRADER|aibudget|budget|limit|Settings|MAX_|MIN_CONFIDENCE|setting", re.I)
 
 
@@ -76,7 +77,11 @@ def test_prompt_has_no_pressure_and_no_owner_words(coins):
 
 def test_prompt_hygiene_regex_fails_on_pressure_words():
     for bad in ("you have a target of 2% a day", "you must trade every day", "try to recover the loss", "make money today",
-                "earn more", "win back the loss", "a profit goal"):
+                "earn more", "win back the loss", "a profit goal",
+                # review R3-F6: the words of a reward or a threat were not on the list, so a prompt could have said them unseen
+                "you will be rewarded for profit", "a bonus for each win", "the best trader wins a prize", "your score is ranked",
+                "you will be ranked against others", "do not miss out", "or we shut you down", "a penalty for losses",
+                "you will be punished"):
         assert PRESSURE.search(bad), bad
     assert not PRESSURE.search("staying in cash is a valid decision")
 
@@ -100,7 +105,10 @@ def test_prompt_size_stays_within_the_stated_typical_tokens():
 def test_part_b_registration_matches_when_present():
     """If the Claude client already lists a typical size for this caller, it is the one stated here."""
     listed = ClaudeJSON.TYPICAL_TOKENS.get(ai.AI_CALLER)
-    assert listed is None or tuple(listed) == ai.TYPICAL_TOKENS
+    # 1.11.0: the registered pair is the hourly call's (the old assertion was `tuple(listed) == ai.TYPICAL_TOKENS`); the daily
+    # figure is unchanged and pinned beside it
+    assert listed is None or tuple(listed) == ai.TYPICAL_TOKENS_HOURLY
+    assert ai.TYPICAL_TOKENS == (3000, 700)
 
 
 # ---- what the AI sees ----

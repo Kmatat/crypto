@@ -116,16 +116,27 @@ class FakeLLM:
         self._spent = 0.0
         self._day = dt.datetime.now(UTC).date()
         self.on_call = None    # a hook a test uses to change the world in the middle of the call
+        self.roll_days = False  # True: the meter starts a new day when the (frozen) wall clock's UTC date changes, as the real one does
+
+    def _roll(self):
+        today = dt.datetime.now(UTC).date()
+        if self.roll_days and today != self._day:
+            self._day, self._spent, self.by_caller = today, 0.0, {}
 
     @property
     def spent_today(self):
+        self._roll()
         return self._spent
 
     def effective_daily_budget(self):
         return self.budget
 
-    def ask(self, system, prompt, schema, effort="medium", caller="other"):
-        self.calls.append({"system": system, "prompt": prompt, "schema": schema, "caller": caller})
+    def ask(self, system, prompt, schema, effort="medium", caller="other", **options):
+        """`options` are the extra limits an hourly call passes (timeout, connect_timeout, retries, max_tokens); they are
+        recorded so a test can check what was asked for."""
+        self._roll()
+        self.calls.append({"system": system, "prompt": prompt, "schema": schema, "caller": caller, "effort": effort,
+                           **options})
         if self.on_call:
             self.on_call()
         if self.raises:
@@ -168,9 +179,8 @@ def make_settings(**kw) -> Settings:
     base = dict(offline=False, symbols=list(SYMBOLS), strategy="trend", starting_balance=10_000.0, max_open_positions=3,
                 max_position_pct=0.10, min_confidence=0.60)
     base.update(kw)
-    s = Settings(**base)
-    s.ai_trader = "paper"          # the field part B adds to Settings; a plain attribute is enough for the AI desk
-    s.ai_trader_balance_usd = 5000.0
+    cadence = base.pop("ai_trader_cadence", "daily")   # the existing tests are about the DAILY rhythm: pin it
+    s = Settings(ai_trader="paper", ai_trader_balance_usd=5000.0, ai_trader_cadence=cadence, **base)
     return s
 
 

@@ -119,7 +119,8 @@ class Orchestrator:
         # with `memory` in MENTOR_CHECKS - the memory's verdict in the checklist. The release list is the event study's
         # owner file next to the journal plus the shipped calendar and the shipped history of past releases
         self._release_owner = Path(s.db_path).with_name("macro_calendar.json") if s.db_path != ":memory:" else None
-        # the AI desk (1.10.0): a second practice account the AI trades once a day, off unless the owner switches it on.
+        # the AI desk (1.10.0): a second practice account the AI trades once a day (once an hour in a new experiment since
+        # 1.11.0), off unless the owner switches it on.
         # Built here without any file or network access (its constructor does none); imported here because it
         # subclasses this class, so a module-level import would be circular
         from .aidesk import AIDesk

@@ -26,6 +26,7 @@ ENV_KEYS = (
     "AI_ORDER",
     "AI_TRADER",
     "AI_TRADER_BALANCE_USD",
+    "AI_TRADER_CADENCE",
     "ANTHROPIC_API_KEY",
     "AUTO_COINS",
     "AUTO_PROMOTE",
@@ -142,6 +143,19 @@ def check_minutes(value: str | None, settings_version: str | None) -> int:
     return 15 if minutes == 60 and not settings_version else minutes
 
 
+AI_COST_NOTE = "AI desk cost note: "
+
+
+def format_problem(problem: str, fix: str = "") -> str:
+    """One entry of Settings.problems() as the owner reads it. The AI desk's hourly cost note is information, not a broken
+    setting (a busy day could pass the AI desk's share of the daily Claude budget, and the AI desk then waits for the next
+    UTC day), so it is a plain note, with no red sign and no 'fix it with desk setup' (the rhythm and the coins are edited in
+    the settings file; `desk setup` does not ask for them). Everything else is a settings problem as before."""
+    if problem.startswith(AI_COST_NOTE):
+        return f"ℹ️ {problem}"
+    return f"🛑 Settings problem: {problem}{fix}"
+
+
 @dataclass
 class Settings:
     mode: str = "simulation"
@@ -176,6 +190,9 @@ class Settings:
     # ---- the AI desk (trader/aidesk.py, 1.10.0): a second, separate PRACTICE account that the AI trades once a day ----
     ai_trader: str = "off"           # off | paper (nothing else exists: the AI desk has no live mode); /aitrader switches it
     ai_trader_balance_usd: float = 5000.0   # that account's starting practice money; fixed when its file is first made
+    # hourly | daily (1.11.0): how often a NEW AI desk experiment decides. It is written into the experiment's start record and
+    # never changes a running one; an experiment started under 1.10.0 (no cadence in its record) stays daily.
+    ai_trader_cadence: str = "hourly"
     auto_update: bool = True         # install new code from GitHub automatically (else only notify)
     # ---- strategy laboratory (trader/lab.py): the desk proposes, tests and promotes strategy cards ----
     lab_enabled: bool = True
@@ -238,8 +255,39 @@ class Settings:
             return self.ai_budget_pct_month
         return 0.0 if self.mode in ("simulation", "testnet") else 0.25
 
-    def problems(self) -> list[str]:
-        """Settings that make the desk unable to do its job. Reported at start and in /health."""
+    def _hourly_cost_problems(self) -> list[str]:
+        """Warnings (never errors) about the cost of an HOURLY AI desk experiment against the owner's daily Claude budget. They
+        say 'a new experiment': this method cannot see the AI desk's file; the callers that can (the start message and /health)
+        leave it out with problems(ai_cost=False) while the file shows a running daily experiment, which costs about a dollar a
+        month and is unaffected."""
+        from . import aitrader as ai
+        coins = max(1, min(ai.AI_HOURLY_MAX_COINS, len(self.symbols)))
+        cap = self.ai_daily_budget_usd
+        if cap <= 0:
+            return []
+        day = ai.cost_range_hourly(self.claude_model, coins)
+        call = ai.call_range(self.claude_model, coins)
+        share = ai.AI_BUDGET_SHARE * cap
+        noun = "coin" if coins == 1 else "coins"
+        if share - call.ceiling < ai.AI_DECIDED_DAY_MIN_ROUNDS * call.typical:
+            return [f"{AI_COST_NOTE}with AI_TRADER_CADENCE=hourly a NEW AI desk experiment (and a running hourly one) asks "
+                    f"Claude every hour, about ${day.typical:.2f} a day for {coins} {noun}, but AI_DAILY_BUDGET_USD ${cap:g} leaves "
+                    f"the AI desk (at most {ai.AI_BUDGET_SHARE:.0%} of it) too little for {ai.AI_DECIDED_DAY_MIN_ROUNDS} rounds a "
+                    "day, so it would have no decided days. Raise the budget in the settings file, use AI_TRADER_CADENCE=daily "
+                    "for a new experiment, a cheaper CLAUDE_MODEL or fewer SYMBOLS (a running daily experiment is not affected)"]
+        if share < day.busy:
+            return [f"{AI_COST_NOTE}with AI_TRADER_CADENCE=hourly, on a busy day a NEW AI desk experiment (and a running hourly one) "
+                    f"can cost about ${day.busy:.2f} for {coins} {noun}, more than the AI desk's share of AI_DAILY_BUDGET_USD ${cap:g} "
+                    f"(${share:.2f}, {ai.AI_BUDGET_SHARE:.0%} of it): the AI desk would then stop for the rest of that UTC day "
+                    "and say so once (the main desk keeps trading; /review waits until 00:00 UTC only if the whole budget is "
+                    "used). Nothing is broken; to avoid that stop raise the budget, and to pay less use AI_TRADER_CADENCE=daily for a "
+                    "new experiment, a cheaper CLAUDE_MODEL or fewer SYMBOLS (all in the settings file)"]
+        return []
+
+    def problems(self, ai_cost: bool = True) -> list[str]:
+        """Settings that make the desk unable to do its job. Reported at start and in /health. `ai_cost=False` leaves out the
+        warning about the hourly AI desk's cost: the callers pass it when the AI desk's file shows a running DAILY experiment
+        (this method cannot see the file), so that experiment is not told about a cost it does not have."""
         out = []
         if self.trend:
             pass   # the daily trend rule has its own exits (TREND_STOP_PCT); the ATR exits and checklist are not used
@@ -291,6 +339,8 @@ class Settings:
             # the AI desk asks Claude and nothing else: without a key it can only say each day that it cannot decide
             out.append("AI_TRADER=paper but there is no Claude key (ANTHROPIC_API_KEY): the AI desk cannot decide anything "
                        "and will say so once every day. Add a key with `desk setup`, or switch it off with /aitrader off")
+        if ai_cost and self.ai_trader == "paper" and not self.offline and self.ai_trader_cadence == "hourly" and self.anthropic_key:
+            out.extend(self._hourly_cost_problems())
         from .agents.events import REQUESTS_PER_EVENT
         if self.events_daily_requests < 0:
             out.append("EVENTS_DAILY_REQUESTS must be 0 (off) or a positive number: the event study is off")
@@ -332,6 +382,13 @@ class Settings:
             typos.append(f"AI_TRADER={ai_trader!r} is not allowed: only off and paper exist (the AI desk trades practice "
                          "money only); off is used")
             ai_trader = "off"
+        # the AI desk's rhythm for a NEW experiment: hourly (default) or daily. Anything else is hourly with a note, never an
+        # error (same rule as AI_TRADER); a running experiment keeps the rhythm written in its start record
+        cadence = os.getenv("AI_TRADER_CADENCE", "hourly").strip().lower() or "hourly"
+        if cadence not in ("hourly", "daily"):
+            typos.append(f"AI_TRADER_CADENCE={cadence!r} is not allowed: only hourly and daily exist; hourly is used (it only "
+                         "matters when a NEW AI desk experiment starts)")
+            cadence = "hourly"
         ai_balance = _tolerant("AI_TRADER_BALANCE_USD", 5000.0, typos)
         if ai_balance < 100:
             typos.append(f"AI_TRADER_BALANCE_USD={ai_balance:g} is below the $100 minimum: the tested value 5000 is used")
@@ -368,6 +425,7 @@ class Settings:
             ai_order=os.getenv("AI_ORDER", "free-first").strip().lower() or "free-first",
             ai_trader=ai_trader,
             ai_trader_balance_usd=ai_balance,
+            ai_trader_cadence=cadence,
             auto_update=_b("AUTO_UPDATE", True),
             lab_enabled=_b("LAB_ENABLED", True),
             head_trader=_b("HEAD_TRADER", True),

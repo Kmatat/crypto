@@ -253,7 +253,10 @@ def test_the_aibudget_text_shows_the_ai_desks_cost_line_only_once_it_has_called(
 
 def test_the_cost_entry_is_registered_and_the_cost_text_uses_the_same_numbers():
     from trader import aitrader as ai
-    assert ClaudeJSON.TYPICAL_TOKENS["aitrader"] == ai.TYPICAL_TOKENS == (3000, 700)
+    # 1.11.0: the registered pair is the HOURLY call's (the old assertion was `== ai.TYPICAL_TOKENS == (3000, 700)`); the
+    # DAILY figure keeps its value and its range is unchanged
+    assert ClaudeJSON.TYPICAL_TOKENS["aitrader"] == ai.TYPICAL_TOKENS_HOURLY == (3400, 700)
+    assert ai.TYPICAL_TOKENS == (3000, 700)
     low, typical, busy, ceiling = ai.cost_range("test-model")
     assert 0 < low < typical < busy < ceiling < 1.0
 

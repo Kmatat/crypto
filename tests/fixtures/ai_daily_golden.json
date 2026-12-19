@@ -1,0 +1,64 @@
+{
+ "digests": {
+  "d1_week": "a2d6141870bd95d6e98286ffcbc80c7fc1dd313401946f9814f1c8e1e6d76792",
+  "s1_stop_out": "764793286e4f9b1c741a94c2ae4312f29b5e8ec056b9a594f05bc8eeea4014bf",
+  "s2_halt_resume": "7027aac63f43606aa29c1a0d83dafd88705af36cdfc4a5d20d176852bd96215b",
+  "s3_many_messages": "f545ae701305d1112b41565ccecb9edf2967e7cadb12fc56a555191c6f64a7cd",
+  "s4_latch": "7a9b81bfaaeff3bf5172c1a92656cf7d19e624965cdcb79ef49b6bbd10bf3805",
+  "s5_real_meter_timeout": "10da5928ab5a0158952b6d965a291eb02ddfe86121ad7b0c1e13115923d3d8e5"
+ },
+ "summary": {
+  "d1_week": {
+   "calls": [
+    0,
+    1,
+    1,
+    2,
+    3,
+    4,
+    4,
+    5
+   ],
+   "closed_trades": 2,
+   "orders": 6,
+   "outbox_ids": [
+    "start",
+    "2026-12-16:round",
+    "2026-12-17:round",
+    "2026-12-18:fail",
+    "2026-12-19:fail",
+    "2026-12-20:fail",
+    "2026-12-21:round"
+   ]
+  },
+  "s1_stop_out": {
+   "outbox_ids": [
+    "start",
+    "2026-12-16:round",
+    "exit:AAAUSDT:2026-12-18T00:05:00+00:00",
+    "2026-12-17:round"
+   ]
+  },
+  "s2_halt_resume": {
+   "outbox_ids": [
+    "start",
+    "2026-12-16:round",
+    "halt:1",
+    "resume:1",
+    "2026-12-17:round"
+   ],
+   "resume_reply": "requested"
+  },
+  "s3_many_messages": {
+   "pending": 30
+  },
+  "s4_latch": {
+   "closed_trades": 92,
+   "verdict": "NOT PROVEN"
+  },
+  "s5_real_meter_timeout": {
+   "last_failure": "unreachable"
+  }
+ },
+ "what": "SHA-256 of each scenario's normalised record, made on the untouched 1.10.0 tree"
+}
