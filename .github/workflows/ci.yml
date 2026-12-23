@@ -1,0 +1,44 @@
+name: CI
+
+# One shared build machine serves every project, so this check is deliberately small and polite:
+#   - it runs only when someone with write access pushes (never for pull requests from forks: the repository is
+#     public and the build machine is private, so outside code must never run on it),
+#   - one run per branch at a time: a newer push cancels an older run that is still waiting or running,
+#   - it is cut off after 20 minutes, and it needs no keys or secrets.
+# What it checks is explained in ci/run_ci.sh (run it by hand with: bash ci/run_ci.sh).
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: install, test, run offline
+    # A copy of the repository (a fork) never uses this build machine.
+    if: github.event.repository.fork == false
+    runs-on: self-hosted
+    timeout-minutes: 20
+    steps:
+      - name: Get the code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install, test and run the product offline
+        run: bash ci/run_ci.sh
+
+      - name: Nothing in the project folder was changed by the run
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "The run changed or created files in the project folder:"
+            git status --porcelain
+            exit 1
+          fi

@@ -1230,6 +1230,25 @@ There are two different kinds of success:
 - **Before going live** you need at least several weeks of testnet results across different
   market conditions, a review of the journal, and an explicit code change to allow live mode.
 
+## Automatic checks on the build machine (CI)
+
+After every push, GitHub hands the code to your build machine, which proves (in about three minutes on an
+ordinary computer) that the product still works, before you rely on it. It does three things, always from a
+brand-new empty environment:
+
+1. installs the exactly-pinned libraries (`requirements.lock`),
+2. runs every automated test, and
+3. starts the product itself and lets it trade 300 simulated cycles offline (no exchange, no keys, no money).
+
+A green tick on the commit in GitHub means all three passed; a red cross means something broke and the log says
+what. It uses no keys, contacts no exchange and deploys nothing: the server's own updater still decides what to
+install (and runs the tests before it does). You can run the same check on any computer with
+`bash ci/run_ci.sh`.
+
+Because one build machine serves all your projects in one queue, the check is kept small: one run per branch, a
+newer push cancels an older run that is still waiting, and it stops itself after 20 minutes. It runs only for
+pushes by people with write access, never for pull requests from other people's copies of this public repository.
+
 ## Project layout
 
 ```
@@ -1265,6 +1284,10 @@ trader/
   aitrader.py       the AI desk's pure logic: the pass mark, what the AI sees, how its answer is checked, the verdict
   aidesk.py         the AI desk: its own practice account (ai_desk.db), the daily round, stops, stop rule, outbox
   aidesk_report.py  its texts: the first message, the daily round, /aitrader status, the /health line
+ci/
+  run_ci.sh         the automatic check: fresh install, every test, the product running offline (bash ci/run_ci.sh)
+.github/workflows/
+  ci.yml            runs that check on the GitHub build machine after every push
 deploy/
   FREE_SERVER_GUIDE.md  click-by-click guide for a free 24/7 server
   setup.sh          one-command server installer
