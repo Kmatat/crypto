@@ -2176,6 +2176,12 @@ class AIDesk:
                 snap.update(state="on" if setting == "paper" else "never", source="setting", started=None, positions=[],
                             outbox=len(self._volatile))
                 return snap
+            if snap["cadence"] == "hourly" and j.get("ai_start") is None:
+                # the file exists (e.g. right after /aitrader on) but the desk's first check has not started the experiment
+                state, source = self._state(j, setting)
+                snap.update(state="on" if state == "on" else "never", source=source, started=None, positions=[],
+                            outbox=len(self._volatile))
+                return snap
             state, source = self._state(j, setting)
             start = j.get("ai_start") or {}
             stats = self._stats(j, main_journal)
